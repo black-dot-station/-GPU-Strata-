@@ -65,8 +65,6 @@ def reserve(offer, budget=PREFERRED_LIMIT, *, allow_jupyter=False, avoid_runtime
                      name="desktop-gpu-" + uuid.uuid4().hex[:16], at=time.time(), previous=gpu.POD)
         order["vram_gb"] = offer.memory
         order["disk"] = inventory.disk_gb(offer.memory)
-        if order["disk"] > DISK_GB:
-            order["strata_iq3_s"] = True
         if allow_jupyter:
             order["allow_jupyter"] = True
         if avoid_runtime_ip:
@@ -94,8 +92,6 @@ def restart(key, pod, previous):
             order["vram_gb"] = previous["vram_gb"]
         if previous.get("allow_jupyter"):
             order["allow_jupyter"] = True
-        if previous.get("strata_iq3_s"):
-            order["strata_iq3_s"] = True
     else:
         disk = pod.get("disk", DISK_GB)
         price = (Decimal(str(pod["cost"])) + disk_cost(disk)).quantize(Decimal(".01"), rounding=ROUND_CEILING)
@@ -225,23 +221,12 @@ def create(key, order):
                "ports":["22/tcp","8888/http"], "mounts":{}, "startJupyter":True, "startSsh":True,
                "env":{"PUBLIC_KEY":public,"RUNPOD_DESKTOP_PAIRING":proof}}
     order["vram_gb"] = selected.memory
-    # The Strata engine is built for CUDA 13. Its model goes on the larger disk, so RAM is not a term.
-    strata_terms = order["disk"] > DISK_GB and not order.get("strata_relaxed")
-    if strata_terms:
-        payload["gpu"]["minCudaVersion"] = "13.0"
     save(order, "submitted", "RunPodに発注しています。")
     try:
         pod = gpu.rest(key, "/v2/pods", payload)
     except gpu.ApiError as exc:
         detail = exc.detail.lower()
         if record_account_refusal(order, exc):
-            return
-        if strata_terms and exc.status in (400, 404, 409, 422):
-            # The stock list does not filter by CUDA 13, so a listed GPU can lack such a host.
-            # RunPod refused before creating anything: order it once more without that term.
-            order["strata_relaxed"] = True
-            save(order, "waiting", "CUDA 13対応のマシンがないため、CUDAの条件を外して発注し直します。")
-            create(key, order)
             return
         if exc.status in (400, 409, 500, 503) and any(t in detail for t in
                 ("no capacity","no longer available","no available","insufficient capacity","out of capacity","no instances","not enough gpu","no longer any gpu","no longer have any instances","no machine available")):

@@ -138,7 +138,7 @@ class Manager(Gtk.ApplicationWindow):
         self.add_action(setup_action)
         self.navigation = Gio.Menu()
         self.navigation.append("AIセットアップ", "win.ai-setup")
-        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"), ("strata", "本家Strata · Qwen"),
+        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"), ("strata", "本家Strata"),
                             ("pod", "Podの電源・状態"), ("console", "RunPod公式管理画面"),
                             ("account", "RunPodの接続設定")):
             self.navigation.append(title, "win.page::" + page)
@@ -518,7 +518,7 @@ class Manager(Gtk.ApplicationWindow):
             self.console_return = None
             self.console_page.section_url = None
         titles = {"market": "RunPod GPU マネージャー", "lab": "作業画面 · JupyterLab",
-                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定", "strata": "本家Strata · Qwen"}
+                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定", "strata": "本家Strata"}
         self.page_title.set_text(titles[page])
         self.context_btn.set_visible(page != "market" or self.lab_page.loaded)
         self.context_btn.set_label("電源・状態" if page in ("lab", "strata") else

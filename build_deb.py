@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
         path.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(src/source,path)
         path.chmod(mode)
-    for file in ('brand.py','guide.py','gpu.py','pod_web.py','account.py','desktop.py','market.py','inventory.py','rental.py','jupyter_gpu.py','strata_bridge.py','strata_page.py','strata_pod.py','strata_source.py','strata_setup.py','idle.py'):
+    for file in ('brand.py','guide.py','gpu.py','pod_web.py','account.py','desktop.py','market.py','inventory.py','rental.py','jupyter_gpu.py','strata_page.py','strata_remote.py','idle.py'):
         deploy(file,'usr/share/runpod-desktop/'+file)
     deploy('gpu-icon.png','usr/share/icons/hicolor/256x256/apps/jp.local.RunpodDesktop.png')
     deploy('jp.local.RunpodDesktop.desktop','usr/share/applications/jp.local.RunpodDesktop.desktop')
@@ -29,7 +29,7 @@ Section: utils
 Priority: optional
 Architecture: all
 Maintainer: {brand['AUTHOR']}
-Depends: python3 (>= 3.10), python3-gi, python3-websocket, gir1.2-gtk-4.0 (>= 4.12), gir1.2-webkit-6.0, gir1.2-soup-3.0, gir1.2-secret-1, gnome-keyring, openssh-client, rsync, libglib2.0-bin, systemd, ptyxis, curl
+Depends: python3 (>= 3.10), python3-gi, python3-websocket, gir1.2-gtk-4.0 (>= 4.12), gir1.2-webkit-6.0, gir1.2-soup-3.0, gir1.2-secret-1, python3-cryptography, gnome-keyring, openssh-client, rsync, libglib2.0-bin, systemd, ptyxis, curl
 Description: {brand['PUBLIC_NAME']}
  Reserve a GPU, manage its power and open a connected JupyterLab.
  Account sign-in, SSH setup and reservation notifications are integrated.

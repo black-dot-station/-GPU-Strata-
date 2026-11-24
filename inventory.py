@@ -9,18 +9,18 @@ from urllib.error import HTTPError
 import urllib.request
 
 import gpu
-from strata_pod import MIN_VRAM_GB
+from strata_remote import MIN_VRAM_GB, OPTION as STRATA_OPTION
 
 ROOT = gpu.PROFILE
 DISK_GB = 50
-# Qwen IQ3_S (83.6 GB) plus the engine fits on this disk, so Strata never depends on the Pod's RAM.
-STRATA_DISK_GB = 100
+# Room for the official Strata, its engine and the model (Qwen IQ3_S with its drafter is about 85 GB).
+STRATA_DISK_GB = 120
 DISK_RATE = Decimal("0.10") / 730  # RunPod container disk, per GB per hour while running
 
 
 def disk_gb(memory):
     """Container disk an order for a GPU with this much VRAM gets."""
-    strata = memory >= MIN_VRAM_GB and (ROOT / "strata-3090ti.enabled").exists()
+    strata = memory >= MIN_VRAM_GB and STRATA_OPTION.exists()
     return STRATA_DISK_GB if strata else DISK_GB
 
 
