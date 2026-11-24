@@ -12,7 +12,21 @@ import gpu
 from strata_pod import MIN_VRAM_GB
 
 ROOT = gpu.PROFILE
-DISK = Decimal("0.007")
+DISK_GB = 50
+# Qwen IQ3_S (83.6 GB) plus the engine fits on this disk, so Strata never depends on the Pod's RAM.
+STRATA_DISK_GB = 100
+DISK_RATE = Decimal("0.10") / 730  # RunPod container disk, per GB per hour while running
+
+
+def disk_gb(memory):
+    """Container disk an order for a GPU with this much VRAM gets."""
+    strata = memory >= MIN_VRAM_GB and (ROOT / "strata-3090ti.enabled").exists()
+    return STRATA_DISK_GB if strata else DISK_GB
+
+
+def disk_cost(gb):
+    return DISK_RATE * gb
+
 NORMAL_INTERVAL = 60
 UNCHANGED_INTERVAL = 120
 MANUAL_INTERVAL = 15
@@ -43,7 +57,7 @@ class Offer:
 
     @property
     def hourly(self):
-        return (self.price + DISK).quantize(Decimal(".01"), rounding=ROUND_CEILING)
+        return (self.price + disk_cost(disk_gb(self.memory))).quantize(Decimal(".01"), rounding=ROUND_CEILING)
 
 
 def request_offers():

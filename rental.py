@@ -18,7 +18,7 @@ import uuid
 from urllib.parse import urlencode
 import gpu
 import inventory
-from inventory import DISK, Offer, catalog
+from inventory import DISK_GB, Offer, catalog, disk_cost
 
 ROOT = gpu.PROFILE
 ORDER = ROOT / "reservation.json"
@@ -64,7 +64,8 @@ def reserve(offer, budget=PREFERRED_LIMIT, *, allow_jupyter=False, avoid_runtime
         order = dict(model=offer.model, title=offer.name, cloud=offer.cloud, limit=str(limit),
                      name="desktop-gpu-" + uuid.uuid4().hex[:16], at=time.time(), previous=gpu.POD)
         order["vram_gb"] = offer.memory
-        if offer.memory >= inventory.MIN_VRAM_GB and (ROOT / "strata-3090ti.enabled").exists():
+        order["disk"] = inventory.disk_gb(offer.memory)
+        if order["disk"] > DISK_GB:
             order["strata_iq3_s"] = True
         if allow_jupyter:
             order["allow_jupyter"] = True
@@ -87,6 +88,8 @@ def restart(key, pod, previous):
     # The caller holds the reservation lock. The worker observes this start and never resends it.
     if previous.get("pod") == pod["id"]:
         order = {k: previous[k] for k in ("name", "pod", "model", "title", "cloud", "limit")}
+        if "disk" in previous:
+            order["disk"] = previous["disk"]
         if "vram_gb" in previous:
             order["vram_gb"] = previous["vram_gb"]
         if previous.get("allow_jupyter"):
@@ -94,9 +97,10 @@ def restart(key, pod, previous):
         if previous.get("strata_iq3_s"):
             order["strata_iq3_s"] = True
     else:
-        price = (Decimal(str(pod["cost"])) + DISK).quantize(Decimal(".01"), rounding=ROUND_CEILING)
+        disk = pod.get("disk", DISK_GB)
+        price = (Decimal(str(pod["cost"])) + disk_cost(disk)).quantize(Decimal(".01"), rounding=ROUND_CEILING)
         order = dict(name=pod["name"], pod=pod["id"], model=pod["gpu"]["id"],
-                     title=gpu.MODEL, cloud=pod["cloud"], limit=str(price))
+                     title=gpu.MODEL, cloud=pod["cloud"], limit=str(price), disk=disk)
     if order["name"] != pod["name"] or not matches_order(pod, order):
         raise RuntimeError("GPU・料金・ディスクが予約条件と一致しないため、起動を中止しました。")
     order["restart_requested"] = time.time()
@@ -215,15 +219,16 @@ def create(key, order):
     proof = secrets.token_hex(32)
     gpu.atomic_write(proof_dir / order["name"], proof)
     public = gpu.IDENTITY.with_suffix(".pub").read_text().strip()
-    payload = {"name":order["name"], "image":IMAGE, "disk":50, "cloud":order["cloud"],
+    order.setdefault("disk", inventory.disk_gb(selected.memory))
+    payload = {"name":order["name"], "image":IMAGE, "disk":order["disk"], "cloud":order["cloud"],
                "gpu":{"id":order["model"],"count":1,"minCudaVersion":"12.8"},
                "ports":["22/tcp","8888/http"], "mounts":{}, "startJupyter":True, "startSsh":True,
                "env":{"PUBLIC_KEY":public,"RUNPOD_DESKTOP_PAIRING":proof}}
     order["vram_gb"] = selected.memory
-    strata_terms = (selected.memory >= inventory.MIN_VRAM_GB and not order.get("strata_relaxed")
-                    and (order.get("strata_iq3_s") or (ROOT / "strata-3090ti.enabled").exists()))
+    # The Strata engine is built for CUDA 13. Its model goes on the larger disk, so RAM is not a term.
+    strata_terms = order["disk"] > DISK_GB and not order.get("strata_relaxed")
     if strata_terms:
-        payload["gpu"].update(minRamPerGpu=62, minCudaVersion="13.0")
+        payload["gpu"]["minCudaVersion"] = "13.0"
     save(order, "submitted", "RunPodに発注しています。")
     try:
         pod = gpu.rest(key, "/v2/pods", payload)
@@ -232,10 +237,10 @@ def create(key, order):
         if record_account_refusal(order, exc):
             return
         if strata_terms and exc.status in (400, 404, 409, 422):
-            # The stock list does not filter by these terms, so a listed GPU can lack a host with
-            # 62 GB RAM and CUDA 13. RunPod refused before creating anything: order it once more without them.
+            # The stock list does not filter by CUDA 13, so a listed GPU can lack such a host.
+            # RunPod refused before creating anything: order it once more without that term.
             order["strata_relaxed"] = True
-            save(order, "waiting", "Strata用の条件（RAM 62 GB・CUDA 13）に合うマシンがないため、通常の条件で発注し直します。")
+            save(order, "waiting", "CUDA 13対応のマシンがないため、CUDAの条件を外して発注し直します。")
             create(key, order)
             return
         if exc.status in (400, 409, 500, 503) and any(t in detail for t in
@@ -259,10 +264,11 @@ def create(key, order):
 def matches_order(pod, order):
     price = pod.get("cost")
     mounts = pod.get("mounts") or {}
-    return (price is not None and Decimal(str(price)) + DISK <= Decimal(order["limit"])
+    disk = order.get("disk", DISK_GB)
+    return (price is not None and Decimal(str(price)) + disk_cost(disk) <= Decimal(order["limit"])
             and (pod.get("gpu") or {}).get("id") == order["model"]
             and (pod.get("gpu") or {}).get("count", 1) == 1
-            and pod.get("cloud") == order["cloud"] and pod.get("disk", 50) == 50
+            and pod.get("cloud") == order["cloud"] and pod.get("disk", DISK_GB) == disk
             and not any(mounts.values()))
 
 

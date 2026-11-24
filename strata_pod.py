@@ -218,7 +218,9 @@ def serve():
     required = sum(size for absent, (size, _) in zip(missing, SHARDS) if absent)
     memory_main = missing[0] and disk_free < required + 4_000_000_000
     if memory_main and (available < SHARDS[0][0] + 5_500_000_000 or disk_free < required - SHARDS[0][0] + 4_000_000_000):
-        raise ValueError('現在のPodの空きRAM・ディスクではIQ3_Sを準備できません。')
+        raise ValueError(f'このPodはディスク空き{disk_free / 1e9:.0f} GB・RAM空き{available / 1e9:.0f} GBで、'
+                         f'Qwen（{sum(s for s, _ in SHARDS) / 1e9:.0f} GB）を置けません。'
+                         'このPodを削除して、GPU一覧から借り直してください（ディスク100 GBで発注します）。')
     status('本家Strataのエンジンを準備しています')
     for asset in ASSETS:
         install_asset(*asset)
