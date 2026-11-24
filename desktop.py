@@ -92,7 +92,7 @@ STATE = {"RUNNING": "稼働中", "EXITED": "停止中", "STARTING": "起動中",
 
 class Manager(Gtk.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="RunPod GPU マネージャー")
+        super().__init__(application=app, title=f"RunPod GPU マネージャー {brand.VERSION}")
         self.set_default_size(835, 635)
         self.add_css_class("gpu")
         self.state = {}
@@ -160,6 +160,9 @@ class Manager(Gtk.ApplicationWindow):
         show_page.connect("activate", self.select_page)
         self.add_action(show_page)
         bar.pack_start(Gtk.MenuButton(label="メニュー", menu_model=self.navigation))
+        version = label("v" + brand.VERSION, "caption")
+        version.set_tooltip_text(f"{brand.PUBLIC_NAME}　バージョン {brand.VERSION}\n{Path(__file__).resolve().parent}")
+        bar.pack_start(version)
         self.context_btn = button("電源・状態", self.context_action)
         self.context_btn.set_visible(False)
         bar.pack_end(self.context_btn)
