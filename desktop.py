@@ -20,7 +20,7 @@ import guide
 import idle
 import market
 import pod_web
-import strata_page
+import ai_page
 import rental
 
 CSS = """
@@ -126,8 +126,8 @@ class Manager(Gtk.ApplicationWindow):
         self.lab_page = pod_web.PodWeb(False, self.stack.set_visible_child_name, self.lab_state_changed)
         self.stack.add_titled(self.console_page, "console", "RunPod管理")
         self.stack.add_titled(self.lab_page, "lab", "JupyterLab")
-        self.strata = strata_page.StrataPage()
-        self.stack.add_titled(self.strata, "strata", "本家Strata")
+        self.ai = ai_page.AIPage()
+        self.stack.add_titled(self.ai, "ai", "Ternary Bonsai")
         self.account_page = account.Account(self.account_finished, self.open_credentials, self.request_sign_out,
             signup=lambda: self.open_console_section("https://console.runpod.io/signup", "account"))
         self.market.billing_btn.connect("clicked", lambda _: self.open_console_section("https://console.runpod.io/user/billing", "market"))
@@ -138,7 +138,7 @@ class Manager(Gtk.ApplicationWindow):
         self.add_action(setup_action)
         self.navigation = Gio.Menu()
         self.navigation.append("AIセットアップ", "win.ai-setup")
-        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"), ("strata", "本家Strata"),
+        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"), ("ai", "Ternary Bonsai"),
                             ("pod", "Podの電源・状態"), ("console", "RunPod公式管理画面"),
                             ("account", "RunPodの接続設定")):
             self.navigation.append(title, "win.page::" + page)
@@ -333,7 +333,7 @@ class Manager(Gtk.ApplicationWindow):
             return
         self.signing_out = True
         self.set_sensitive(False)
-        self.strata.reset()
+        self.ai.reset()
         self.console_page.discard()
         self.lab_page.discard()
         self.follow_pod = self.follow_source = None
@@ -438,10 +438,10 @@ class Manager(Gtk.ApplicationWindow):
             return
         order = self.market.order or {}
         jupyter_only = order.get("pod") == pod and order.get("connection_mode") == "jupyter"
-        if not jupyter_only and self.strata.auto.get_active() and rental.inventory.strata_candidate(gpu.target_settings()) is not False:
+        if not jupyter_only and self.ai.auto.get_active() and rental.inventory.ai_candidate(gpu.target_settings()) is not False:
             self.follow_pod = self.follow_source = None
-            self.stack.set_visible_child_name("strata")
-            self.strata.activate()
+            self.stack.set_visible_child_name("ai")
+            self.ai.activate()
             return
         self.follow_pod, self.follow_source = pod, source
         if source == "start":
@@ -489,14 +489,14 @@ class Manager(Gtk.ApplicationWindow):
             if page == "market":
                 self.market.check_balance()
             return
-        if self.stack.get_visible_child_name() in ("lab", "strata"):
+        if self.stack.get_visible_child_name() in ("lab", "ai"):
             self.stack.set_visible_child_name("pod")
         else:
             self.stack.set_visible_child_name("lab" if self.lab_page.loaded else "market")
 
     def ai_setup(self, *_):
-        self.strata.setup()
-        self.stack.set_visible_child_name("strata")
+        self.ai.setup()
+        self.stack.set_visible_child_name("ai")
 
     def select_page(self, _, value):
         if self.follow_source == "startup":
@@ -518,10 +518,10 @@ class Manager(Gtk.ApplicationWindow):
             self.console_return = None
             self.console_page.section_url = None
         titles = {"market": "RunPod GPU マネージャー", "lab": "作業画面 · JupyterLab",
-                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定", "strata": "本家Strata"}
+                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定", "ai": "Ternary Bonsai"}
         self.page_title.set_text(titles[page])
         self.context_btn.set_visible(page != "market" or self.lab_page.loaded)
-        self.context_btn.set_label("電源・状態" if page in ("lab", "strata") else
+        self.context_btn.set_label("電源・状態" if page in ("lab", "ai") else
                                    ("作業に戻る" if self.lab_page.loaded else "GPU一覧に戻る"))
         if page == "console" and self.console_return:
             self.context_btn.set_label("残高を再確認して戻る" if self.console_return == "market" else "接続設定に戻る")
@@ -533,8 +533,8 @@ class Manager(Gtk.ApplicationWindow):
             if page is self.console_page and self.console_return and not manual:
                 return
             page.activate(manual)
-        elif page == self.strata:
-            self.strata.activate()
+        elif page == self.ai:
+            self.ai.activate()
         elif page == self.market:
             if manual:
                 self.market.fetch(manual=True)
@@ -544,8 +544,8 @@ class Manager(Gtk.ApplicationWindow):
             self.poll_pod()
 
     def poll_pod(self):
-        if self.strata.pod and self.strata.pod != pod_web.target():
-            self.strata.reset()
+        if self.ai.pod and self.ai.pod != pod_web.target():
+            self.ai.reset()
         if self.signing_out:
             return True
         if self.follow_pod or (self.stack.get_visible_child_name() == "lab" and market.on_screen(self)):
@@ -559,7 +559,7 @@ class Manager(Gtk.ApplicationWindow):
         if self.busy or self.power_busy or self.signing_out:
             self.notice.set_text("処理中です。完了までこのウィンドウを最小化できます。")
             return True
-        self.strata.shutdown()
+        self.ai.shutdown()
         self.market.shutdown()
         self.console_page.shutdown()
         self.lab_page.shutdown()
@@ -569,8 +569,8 @@ class Manager(Gtk.ApplicationWindow):
         return False
 
     def keep_awake(self):
-        # Python jobs, GPU tests and Strata preparation can run for minutes with little GPU use.
-        if self.busy or self.power_busy or self.strata.working():
+        # Python jobs, GPU tests and AI preparation can run for minutes with little GPU use.
+        if self.busy or self.power_busy or self.ai.working():
             with suppress(OSError):
                 idle.hold()
         return True
@@ -701,7 +701,7 @@ class Manager(Gtk.ApplicationWindow):
         self.show_ssh_details()
         if self.stopping_pod == gpu.POD and key in ("EXITED", "TERMINATED"):
             self.stopping_pod = None
-            self.strata.reset()
+            self.ai.reset()
             self.lab_page.discard()
             self.stack.set_visible_child_name("market")
             self.market.message.set_text("GPUを停止しました。次に使うGPUを選べます。")

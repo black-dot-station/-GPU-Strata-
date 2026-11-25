@@ -9,19 +9,16 @@ from urllib.error import HTTPError
 import urllib.request
 
 import gpu
-from strata_remote import MIN_VRAM_GB, OPTION as STRATA_OPTION
+from ai_remote import MIN_VRAM_GB
 
 ROOT = gpu.PROFILE
 DISK_GB = 50
-# Room for the official Strata, its engine and the model (Qwen IQ3_S with its drafter is about 85 GB).
-STRATA_DISK_GB = 120
 DISK_RATE = Decimal("0.10") / 730  # RunPod container disk, per GB per hour while running
 
 
 def disk_gb(memory):
-    """Container disk an order for a GPU with this much VRAM gets."""
-    strata = memory >= MIN_VRAM_GB and STRATA_OPTION.exists()
-    return STRATA_DISK_GB if strata else DISK_GB
+    """Container disk an order gets. The AI model is about 6 GB, so every GPU gets the same disk."""
+    return DISK_GB
 
 
 def disk_cost(gb):
@@ -119,7 +116,7 @@ def read_snapshot():
         return Snapshot()
 
 
-def strata_candidate(target):
+def ai_candidate(target):
     """Return None for legacy targets missing catalog data; the Pod can still be probed over SSH."""
     if not target.get("id"):
         return False
