@@ -19,7 +19,7 @@ MIN_VRAM_GB = 12                  # 5.9 GB model + draft head + 16K context used
 POD_PORT = 18697
 OPTION = gpu.PROFILE / 'ai-auto.enabled'
 COPIES_FILE = gpu.PROFILE / 'ai-copies'
-MAX_COPIES = 3
+MAX_COPIES = 2
 VRAM_PER_COPY_GB = 10             # one server used about 8 GB; leave room for long answers
 
 BUILD = 'prism-b12128-d7b2896'    # the build the model card's CUDA preset names
