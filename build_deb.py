@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
         path.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(src/source,path)
         path.chmod(mode)
-    for file in ('brand.py','guide.py','gpu.py','pod_web.py','account.py','desktop.py','market.py','inventory.py','rental.py','jupyter_gpu.py','ai_page.py','ai_remote.py','idle.py'):
+    for file in ('brand.py','guide.py','gpu.py','pod_web.py','account.py','desktop.py','market.py','inventory.py','rental.py','jupyter_gpu.py','idle.py'):
         deploy(file,'usr/share/runpod-desktop/'+file)
     deploy('gpu-icon.png','usr/share/icons/hicolor/256x256/apps/jp.local.RunpodDesktop.png')
     deploy('jp.local.RunpodDesktop.desktop','usr/share/applications/jp.local.RunpodDesktop.desktop')
