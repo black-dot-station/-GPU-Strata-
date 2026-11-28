@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import codecs
 import datetime
+import os
 from pathlib import Path
 import subprocess
 from contextlib import suppress
@@ -9,6 +10,11 @@ import threading
 import time
 from time import monotonic
 
+# The GL renderer keeps about twice the memory for this form-style window (WebKit pages scroll as fast with cairo).
+# Programs started from here (terminal, file manager) get the user's own choice back: see gpu.child_env().
+if "GSK_RENDERER" not in os.environ:
+    os.environ["GSK_RENDERER"] = "cairo"
+    os.environ["RUNPOD_DESKTOP_RENDERER"] = "1"
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -20,6 +26,7 @@ import guide
 import idle
 import market
 import pod_web
+import ai_page
 import rental
 
 CSS = """
@@ -125,13 +132,19 @@ class Manager(Gtk.ApplicationWindow):
         self.lab_page = pod_web.PodWeb(False, self.stack.set_visible_child_name, self.lab_state_changed)
         self.stack.add_titled(self.console_page, "console", "RunPod管理")
         self.stack.add_titled(self.lab_page, "lab", "JupyterLab")
+        self.ai = ai_page.AIPage()
+        self.stack.add_titled(self.ai, "ai", "AI · Inkling")
         self.account_page = account.Account(self.account_finished, self.open_credentials, self.request_sign_out,
             signup=lambda: self.open_console_section("https://console.runpod.io/signup", "account"))
         self.market.billing_btn.connect("clicked", lambda _: self.open_console_section("https://console.runpod.io/user/billing", "market"))
         self.market.account_btn.connect("clicked", lambda _: self.select_page(None, GLib.Variant("s", "account")))
         self.stack.add_named(self.account_page, "account")
+        setup_action = Gio.SimpleAction.new("ai-setup", None)
+        setup_action.connect("activate", self.ai_setup)
+        self.add_action(setup_action)
         self.navigation = Gio.Menu()
-        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"),
+        self.navigation.append("AIセットアップ", "win.ai-setup")
+        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"), ("ai", "AI · Inkling"),
                             ("pod", "Podの電源・状態"), ("console", "RunPod公式管理画面"),
                             ("account", "RunPodの接続設定")):
             self.navigation.append(title, "win.page::" + page)
@@ -291,7 +304,6 @@ class Manager(Gtk.ApplicationWindow):
         self.market.balance_label.connect("notify::label", self.guide.refresh)
         self.account_page.title.connect("notify::label", self.guide.refresh)
         self.poll_timer = GLib.timeout_add_seconds(12, self.poll_pod)
-        self.log_timer = GLib.timeout_add(180, self.flush_log)
         self.hold_timer = GLib.timeout_add_seconds(30, self.keep_awake)
         if not gpu.connection().get("configured"):
             self.stack.set_visible_child_name("account")
@@ -326,6 +338,7 @@ class Manager(Gtk.ApplicationWindow):
             return
         self.signing_out = True
         self.set_sensitive(False)
+        self.ai.pod_gone()
         self.console_page.discard()
         self.lab_page.discard()
         self.follow_pod = self.follow_source = None
@@ -428,6 +441,13 @@ class Manager(Gtk.ApplicationWindow):
     def begin_work(self, pod, source):
         if self.signing_out:
             return
+        order = self.market.order or {}
+        jupyter_only = order.get("pod") == pod and order.get("connection_mode") == "jupyter"
+        if not jupyter_only and self.ai.wants_auto() and rental.inventory.ai_candidate(gpu.target_settings()) is not False:
+            self.follow_pod = self.follow_source = None
+            self.stack.set_visible_child_name("ai")
+            self.ai.activate()
+            return
         self.follow_pod, self.follow_source = pod, source
         if source == "start":
             self.start_grace_until = monotonic() + 90
@@ -474,10 +494,14 @@ class Manager(Gtk.ApplicationWindow):
             if page == "market":
                 self.market.check_balance()
             return
-        if self.stack.get_visible_child_name() == "lab":
+        if self.stack.get_visible_child_name() in ("lab", "ai"):
             self.stack.set_visible_child_name("pod")
         else:
             self.stack.set_visible_child_name("lab" if self.lab_page.loaded else "market")
+
+    def ai_setup(self, *_):
+        self.ai.setup()
+        self.stack.set_visible_child_name("ai")
 
     def select_page(self, _, value):
         if self.follow_source == "startup":
@@ -499,10 +523,10 @@ class Manager(Gtk.ApplicationWindow):
             self.console_return = None
             self.console_page.section_url = None
         titles = {"market": "RunPod GPU マネージャー", "lab": "作業画面 · JupyterLab",
-                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定"}
+                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定", "ai": "AI · Inkling"}
         self.page_title.set_text(titles[page])
         self.context_btn.set_visible(page != "market" or self.lab_page.loaded)
-        self.context_btn.set_label("電源・状態" if page == "lab" else
+        self.context_btn.set_label("電源・状態" if page in ("lab", "ai") else
                                    ("作業に戻る" if self.lab_page.loaded else "GPU一覧に戻る"))
         if page == "console" and self.console_return:
             self.context_btn.set_label("残高を再確認して戻る" if self.console_return == "market" else "接続設定に戻る")
@@ -514,6 +538,8 @@ class Manager(Gtk.ApplicationWindow):
             if page is self.console_page and self.console_return and not manual:
                 return
             page.activate(manual)
+        elif page == self.ai:
+            self.ai.activate()
         elif page == self.market:
             if manual:
                 self.market.fetch(manual=True)
@@ -523,6 +549,8 @@ class Manager(Gtk.ApplicationWindow):
             self.poll_pod()
 
     def poll_pod(self):
+        if self.ai.pod and self.ai.pod != pod_web.target():
+            self.ai.pod_gone()
         if self.signing_out:
             return True
         if self.follow_pod or (self.stack.get_visible_child_name() == "lab" and market.on_screen(self)):
@@ -536,17 +564,17 @@ class Manager(Gtk.ApplicationWindow):
         if self.busy or self.power_busy or self.signing_out:
             self.notice.set_text("処理中です。完了までこのウィンドウを最小化できます。")
             return True
+        self.ai.shutdown()
         self.market.shutdown()
         self.console_page.shutdown()
         self.lab_page.shutdown()
         GLib.source_remove(self.poll_timer)
-        GLib.source_remove(self.log_timer)
         GLib.source_remove(self.hold_timer)
         return False
 
     def keep_awake(self):
-        # Python jobs and GPU tests can run for minutes with little GPU use.
-        if self.busy or self.power_busy:
+        # Python jobs, GPU tests and preparing the AI on a Pod can run for minutes with little GPU use.
+        if self.busy or self.power_busy or self.ai.working():
             with suppress(OSError):
                 idle.hold()
         return True
@@ -677,6 +705,7 @@ class Manager(Gtk.ApplicationWindow):
         self.show_ssh_details()
         if self.stopping_pod == gpu.POD and key in ("EXITED", "TERMINATED"):
             self.stopping_pod = None
+            self.ai.pod_gone()
             self.lab_page.discard()
             self.stack.set_visible_child_name("market")
             self.market.message.set_text("GPUを停止しました。次に使うGPUを選べます。")
@@ -724,7 +753,10 @@ class Manager(Gtk.ApplicationWindow):
 
     def queue_log(self, text):
         with self.lock:
+            idle = not self.pending_log
             self.pending_log = (self.pending_log + text)[-32000:]
+        if idle:
+            GLib.timeout_add(180, self.flush_log)
 
     def flush_log(self):
         with self.lock:
@@ -735,7 +767,7 @@ class Manager(Gtk.ApplicationWindow):
             if count > 40000:
                 self.buf.delete(self.buf.get_start_iter(), self.buf.get_iter_at_offset(count - 32000))
             self.view.scroll_to_iter(self.buf.get_end_iter(), 0, False, 0, 0)
-        return True
+        return False
 
     def perform(self, message, task):
         if self.busy or self.power_busy:
@@ -785,16 +817,20 @@ class Manager(Gtk.ApplicationWindow):
 
     def results(self):
         gpu.RESULTS.mkdir(parents=True, exist_ok=True)
-        Gio.AppInfo.launch_default_for_uri(gpu.RESULTS.as_uri(), None)
+        context, env = Gio.AppLaunchContext(), gpu.child_env()
+        for name in ("GSK_RENDERER", "RUNPOD_DESKTOP_RENDERER"):
+            if name not in env:
+                context.unsetenv(name)
+        Gio.AppInfo.launch_default_for_uri(gpu.RESULTS.as_uri(), context)
 
     def terminal(self):
         if not self.online:
             command = gpu.proxy_shell(self.state)
             if command:
-                subprocess.Popen(["ptyxis", "--new-window", "--", *command])
+                subprocess.Popen(["ptyxis", "--new-window", "--", *command], env=gpu.child_env())
             return
         subprocess.Popen(["ptyxis", "--new-window", "--", "ssh", "-t", *gpu.ssh_options(), gpu.HOST,
-                          "cd /workspace && exec bash -l"])
+                          "cd /workspace && exec bash -l"], env=gpu.child_env())
 
     def repair(self):
         self.busy = True
@@ -905,6 +941,10 @@ class Desktop(Gtk.Application):
             css.load_from_string(CSS)
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             window = Manager(self)
+            window.present()
+            # Nothing is focused at first: a focused search box blinks its cursor and redraws the window all the time.
+            window.set_focus(None)
+            return
         window.present()
 
 

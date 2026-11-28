@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 import urllib.request
 
 import gpu
+from strata_ai import MIN_VRAM_GB
 
 ROOT = gpu.PROFILE
 DISK_GB = 50
@@ -16,7 +17,7 @@ DISK_RATE = Decimal("0.10") / 730  # RunPod container disk, per GB per hour whil
 
 
 def disk_gb(memory):
-    """Container disk an order gets; every GPU gets the same disk."""
+    """Container disk an order gets. The AI model is about 11 GB, so every GPU gets the same disk."""
     return DISK_GB
 
 
@@ -114,6 +115,21 @@ def read_snapshot():
     except (FileNotFoundError, ValueError, TypeError, KeyError, ArithmeticError):
         return Snapshot()
 
+
+def ai_candidate(target):
+    """Return None for legacy targets missing catalog data; the Pod can still be probed over SSH."""
+    if not target.get("id"):
+        return False
+    model = target.get("gpu_id") or target.get("model") or ""
+    if model.upper().startswith(("AMD", "INTEL")):
+        return False
+    memory = target.get("vram_gb")
+    if isinstance(memory, int) and model.upper().startswith("NVIDIA"):
+        return memory >= MIN_VRAM_GB
+    for offer in read_snapshot().offers:
+        if model.casefold() in (offer.model.casefold(), offer.name.casefold()):
+            return offer.memory >= MIN_VRAM_GB
+    return None
 
 
 def retry_seconds(headers, now):

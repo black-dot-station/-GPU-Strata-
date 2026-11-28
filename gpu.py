@@ -24,6 +24,14 @@ from gi.repository import GLib, Secret
 PROFILE = Path(GLib.get_user_config_dir()) / "runpod-desktop"
 target_file = PROFILE / "target.json"
 HOST = "runpod-appraisal"
+def child_env():
+    """This process's environment for the programs it starts, without the renderer the desktop window chose for itself."""
+    env = dict(os.environ)
+    if env.pop("RUNPOD_DESKTOP_RENDERER", None):
+        env.pop("GSK_RENDERER", None)
+    return env
+
+
 def connection():
     path = PROFILE / "connection.json"
     return json.loads(path.read_text()) if path.exists() else {}
