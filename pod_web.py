@@ -4,6 +4,7 @@ from http.cookies import SimpleCookie
 import json
 from pathlib import Path
 import re
+import subprocess
 import threading
 from time import monotonic
 from urllib.parse import urlencode, urlsplit
@@ -70,8 +71,29 @@ def lab_state(pod, connected):
     if connected:
         return status, []
     env = state.get("env") or {}
-    password = env.get("JUPYTER_PASSWORD") or env.get("JUPYTER_TOKEN") or ""
+    password = env.get("JUPYTER_PASSWORD") or env.get("JUPYTER_TOKEN") or jupyter_token(pod)
+    if not password:
+        return "NO_TOKEN", []
     return status, login_cookies(lab_origin(pod), password)
+
+
+def jupyter_token(pod):
+    """Pods made before 2.4.1 got a token the app was never told. Ask the Pod's JupyterLab over SSH."""
+    if pod != gpu.POD:
+        return ""
+    try:
+        result = subprocess.run(gpu.ssh() + ["jupyter server list --json 2>/dev/null"],
+                                capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    for line in result.stdout.decode(errors="replace").splitlines():
+        try:
+            server = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(server, dict) and server.get("port") == 8888 and isinstance(server.get("token"), str):
+            return server["token"]
+    return ""
 
 
 def console_paths(profile):
@@ -126,23 +148,36 @@ class PodWeb(Gtk.Box):
         self.pages = Gtk.Stack(vexpand=True, hexpand=True)
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                         valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        self.spinner = Gtk.Spinner(spinning=True, visible=False, width_request=32, height_request=32)
+        empty.append(self.spinner)
         self.message = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
         self.message.add_css_class("heading")
         empty.append(self.message)
         actions = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
-        for text, action in (("再接続", lambda: self.activate(True)),
-                             ("Podを操作", lambda: navigate("pod")),
+        self.retry = Gtk.Button(label="再接続")
+        self.retry.connect("clicked", lambda _: self.activate(True))
+        actions.append(self.retry)
+        self.others = []
+        for text, action in (("Podを操作", lambda: navigate("pod")),
                              ("GPU一覧・予約", lambda: navigate("market"))):
             control = Gtk.Button(label=text)
             control.connect("clicked", lambda _, f=action: f())
             actions.append(control)
+            self.others.append(control)
         empty.append(actions)
+        self.waiting_since = None
         self.pages.add_named(empty, "status")
         self.append(self.pages)
 
-    def status(self, message):
+    def status(self, message, waiting=False):
         self.loaded = False
         self.message.set_text(message)
+        self.spinner.set_visible(waiting)
+        self.retry.set_label("今すぐ確かめる" if waiting else "再接続")
+        for control in self.others:
+            control.set_visible(not waiting)
+        if not waiting:
+            self.waiting_since = None
         self.pages.set_visible_child_name("status")
 
     def discard(self):
@@ -195,7 +230,7 @@ class PodWeb(Gtk.Box):
         serial = self.serial
         connected = self.loaded and not manual
         if not self.loaded:
-            self.status("JupyterLabの接続先を確認中…")
+            self.status("JupyterLabの接続先を確認中…", waiting=True)
         def work():
             try:
                 status, cookies = lab_state(pod, connected)
@@ -216,6 +251,10 @@ class PodWeb(Gtk.Box):
         if self.pod != current:
             self.discard()
             return
+        if state == "NO_TOKEN" and (self.waiting_since is None or monotonic() - self.waiting_since < 90):
+            state = "TOKEN_WAIT"
+        elif state == "NO_TOKEN":
+            state = "RUNNING"   # A Pod without SSH: open JupyterLab's own sign-in page.
         if state == "RUNNING":
             if not connected:
                 self.open_view(lab_origin(self.pod) + "/lab", cookies)
@@ -225,17 +264,31 @@ class PodWeb(Gtk.Box):
         if state == "RETRY" and self.loaded:
             self.origin.set_text(f"Pod  {self.pod}　·　接続状態を再確認中")
             return
+        waiting = state not in ("EXITED", "TERMINATED", "NO_PORT")
+        if waiting:
+            if self.waiting_since is None:
+                self.waiting_since = monotonic()
+            self.next_check = monotonic() + 4
+            GLib.timeout_add_seconds(5, self.again, serial)
         if state in ("EXITED", "TERMINATED") and self.view:
             self.discard()
         message = {
             "EXITED": "Podは停止中です。起動すると、ここにJupyterLabが開きます。",
             "TERMINATED": "Podは削除されています。GPU一覧から次のPodを選べます。",
             "NO_PORT": "このPodにはJupyterLab用の8888番HTTPポートがありません。",
-            "RETRY": "JupyterLabの接続を待っています。1分後に再確認します。",
+            "RETRY": "Podは稼働中です。JupyterLab が立ち上がるのを待っています。\n数秒ごとに確かめて、開けしだい表示します。",
+            "TOKEN_WAIT": "Podは稼働中です。JupyterLab に入るための合言葉を受け取っています。\n数秒ごとに確かめて、開けしだい表示します。",
         }.get(state, "Podの起動を待っています。準備が整うと自動で接続します。")
-        self.status(message)
+        if waiting:
+            message += f"（{int(monotonic() - self.waiting_since)}秒）"
+        self.status(message, waiting)
         if self.on_state:
             self.on_state(self.pod, state)
+
+    def again(self, serial):
+        if not self.closed and serial == self.serial and not self.loaded and not self.checking:
+            self.activate()
+        return False
 
     def open_view(self, url, headers):
         if self.view is None:

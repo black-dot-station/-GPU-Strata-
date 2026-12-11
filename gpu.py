@@ -114,14 +114,17 @@ def rest(key, path, payload=None):
     return request(path, payload, key=key)
 
 
-def request(path, payload=None, *, key=None):
+def request(path, payload=None, *, key=None, method=None):
     client = http.client.HTTPSConnection("api.runpod.io", timeout=18)
     try:
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = "Bearer " + key
         encoded = json.dumps(payload).encode() if payload is not None else None
-        client.request("POST" if encoded else "GET", path,
+        if encoded and path.startswith("/v2/signup/"):
+            # RunPod's sign-in endpoints refuse a POST without one (422, since December 2026).
+            headers["Idempotency-Key"] = str(uuid.uuid4())
+        client.request(method or ("POST" if encoded else "GET"), path,
                        body=encoded, headers=headers)
         response = client.getresponse()
         body = response.read()
@@ -137,9 +140,19 @@ def request(path, payload=None, *, key=None):
             except (ValueError, AttributeError):
                 detail = response.reason
             raise ApiError(response.status, detail)
-        return json.loads(body)
+        return json.loads(body) if body.strip() else {}
     finally:
         client.close()
+
+
+def delete_pod(key, pod):
+    """Delete a stopped Pod and its disk for good. Refuses a running Pod or the one in use."""
+    if not re.fullmatch(r"[a-z0-9]{8,32}", pod or "") or pod == POD:
+        raise ValueError("使っているPodは削除できません。")
+    state = rest(key, f"/v2/pods/{pod}")
+    if state.get("id") != pod or state.get("status") != "EXITED" or "terminate" not in state.get("actions", []):
+        raise RuntimeError("止まっているPodだけ削除できます。")
+    request(f"/v2/pods/{pod}", key=key, method="DELETE")
 
 
 def change_power(key, action):

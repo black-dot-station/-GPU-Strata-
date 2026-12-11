@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import gi
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 
 import gpu
 import rental
@@ -48,6 +48,30 @@ def resend_code(attempt):
 def available_pods(key):
     return [p for p in rental.instance_list(key) if p.get("gpu") and p.get("status") != "TERMINATED"
             and re.fullmatch("[a-z0-9]{8,32}", p.get("id", ""))]
+
+
+def leftovers(pods):
+    return rental.old_pods(pods)
+
+
+def pod_label(pod):
+    model = str((pod.get("gpu") or {}).get("id") or "GPU").removeprefix("NVIDIA ").removeprefix("GeForce ")
+    status = {"RUNNING": "稼働中", "EXITED": "停止中"}.get(pod.get("status"), pod.get("status") or "")
+    made = str(pod.get("createdAt") or "")[5:10].replace("-", "/")
+    mark = "（使用中）" if pod["id"] == gpu.POD else ""
+    return "　·　".join(x for x in (f"{model}{mark}", status, made and f"{made} 作成", pod["id"]) if x)
+
+
+def delete_leftovers(pods):
+    key = gpu.load_key()
+    done, failed = 0, []
+    for pod in pods:
+        try:
+            gpu.delete_pod(key, pod["id"])
+            done += 1
+        except (OSError, ValueError, RuntimeError, gpu.ApiError) as exc:
+            failed.append(f"{pod['id']}: {exc}")
+    return done, failed
 
 
 def prepare_login():
@@ -370,21 +394,48 @@ class Account(Gtk.Box):
                      lambda: self.button("本人確認からやり直す", self.start), stage="pods")
 
     def choose(self, pods, auto):
+        old = leftovers(pods)
+        pods = [p for p in pods if p not in old]
+        pods = sorted(pods, key=lambda p: str(p.get("createdAt") or ""), reverse=True)
+        pods.sort(key=lambda p: (p["id"] != gpu.POD, p.get("status") != "RUNNING"))
         self.pods = pods
-        if auto and len(pods) <= 1:
+        if auto and len(pods) <= 1 and not old:
             self.complete(pods[0] if pods else None)
             return
         self.form("RunPodに接続済み", "使いたいPodを選べます。新しくGPUを借りる場合は「GPU一覧へ」を選んでください。",
                   "新しく借りるときは「GPU一覧へ」、すでに借りているPodを使うときは「このPodを使う」を押してください。")
         if pods:
-            labels = [f"{p.get('name') or 'Pod'}　·　{p['id']}" for p in pods]
+            labels = [pod_label(p) for p in pods]
             choices = Gtk.DropDown.new_from_strings(labels)
             choices.set_selected(next((i for i,p in enumerate(pods) if p['id']==gpu.POD), 0))
             self.fields.append(choices)
             self.button("このPodを使う", lambda: self.complete(pods[choices.get_selected()]), True)
         self.button("GPU一覧へ", lambda: self.complete(next((p for p in pods if p['id']==gpu.POD), None)))
+        if old:
+            self.button(f"前に借りて止めたままのPodを削除（{len(old)}台）", lambda: self.clean(old))
         if self.logout:
             self.button("サインアウト", self.logout)
+
+    def clean(self, old):
+        dialog = Gtk.AlertDialog(
+            message=f"前に借りて止めたままのPod {len(old)}台を削除しますか？",
+            detail="このアプリが借りるたびに作ったPodのうち、止まっていて今は使っていないものです。"
+                   "中のファイル（ダウンロードしたモデルなど）もRunPodから消え、元に戻せません。"
+                   "止めたPodでもディスクの保管料がかかる場合があり、削除すればそれも止まります。"
+                   "いま使っているPodと、このアプリが作っていないPodは消しません。新しく借りたPodが使えるようになったときにも、前のPodは自動で削除します。",
+            buttons=["やめる", "削除する"], cancel_button=0, default_button=0)
+        def answered(source, result):
+            try:
+                if source.choose_finish(result) != 1:
+                    return
+            except GLib.Error:
+                return
+            def deleted(outcome):
+                done, failed = outcome
+                self.discover(auto=False)
+                self.note.set_text(f"{done}台削除しました。" + (f"消せなかったもの：{' / '.join(failed)[:300]}" if failed else ""))
+            self.perform(lambda: delete_leftovers(old), deleted, f"{len(old)}台のPodを削除しています…")
+        dialog.choose(self.get_root(), None, answered)
 
     def complete(self, pod):
         self.perform(lambda: set_target(pod), lambda _: self.finish(), "接続先を保存しています…",

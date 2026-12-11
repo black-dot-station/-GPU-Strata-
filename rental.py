@@ -219,7 +219,9 @@ def create(key, order):
     payload = {"name":order["name"], "image":IMAGE, "disk":order["disk"], "cloud":order["cloud"],
                "gpu":{"id":order["model"],"count":1,"minCudaVersion":"13.0"},
                "ports":["22/tcp","8888/http"], "mounts":{}, "startJupyter":True, "startSsh":True,
-               "env":{"PUBLIC_KEY":public,"RUNPOD_DESKTOP_PAIRING":proof}}
+               "env":{"PUBLIC_KEY":public,"RUNPOD_DESKTOP_PAIRING":proof,
+                      # Without it RunPod no longer starts JupyterLab with a known token; the work page signs in with it.
+                      "JUPYTER_PASSWORD":secrets.token_urlsafe(24)}}
     order["vram_gb"] = selected.memory
     save(order, "submitted", "RunPodに発注しています。")
     try:
@@ -396,6 +398,9 @@ def boot(key, order):
         message = ("JupyterでGPU計算を確認しました。直接SSHは未接続です。" if use_jupyter
                    else "SSH接続・PyTorchのGPU計算を確認しました。")
         save(order, "ready", message)
+        removed = remove_old_pods(key, order)
+        if removed:
+            save(order, "ready", f"{message} 前に借りて止めたままのPodを{removed}台削除しました。")
         try:
             subprocess.run(["gapplication", "launch", "jp.local.RunpodDesktop"], check=True, timeout=10)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -406,6 +411,34 @@ def boot(key, order):
             return
         order["reason"] = "RunPodの起動エラーです。"
         save(order, "stopping", order["reason"])
+
+
+def old_pods(pods, keep=()):
+    """Pods this app made for earlier rentals that are stopped and no longer in use."""
+    order = read_order() or {}
+    busy = order.get("pod") if order.get("state") not in TERMINAL else None
+    keep = {gpu.POD, busy, *keep} - {None, ""}
+    return [p for p in pods if str(p.get("name", "")).startswith("desktop-gpu-") and p.get("status") == "EXITED"
+            and p.get("id") not in keep]
+
+
+def remove_old_pods(key, order):
+    """Once a new rental is ready, delete the app's earlier stopped Pods so they do not pile up (and keep
+    charging for their disks). Pods the app did not make, and the new one, are never touched."""
+    try:
+        old = old_pods(instance_list(key), keep=(order.get("pod"),))
+    except (OSError, ValueError, gpu.ApiError) as exc:
+        print(f"古いPodの一覧を取れませんでした: {exc}", file=sys.stderr)
+        return 0
+    removed = 0
+    for pod in old:
+        try:
+            gpu.delete_pod(key, pod["id"])
+            removed += 1
+        except (OSError, ValueError, RuntimeError, gpu.ApiError) as exc:
+            print(f"古いPod {pod['id']} を削除できませんでした: {exc}", file=sys.stderr)
+    order["removed_pods"] = removed
+    return removed
 
 
 def start_ai(order):
