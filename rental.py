@@ -217,7 +217,7 @@ def create(key, order):
     public = gpu.IDENTITY.with_suffix(".pub").read_text().strip()
     order.setdefault("disk", inventory.disk_gb(selected.memory))
     payload = {"name":order["name"], "image":IMAGE, "disk":order["disk"], "cloud":order["cloud"],
-               "gpu":{"id":order["model"],"count":1,"minCudaVersion":"12.8"},
+               "gpu":{"id":order["model"],"count":1,"minCudaVersion":"13.0"},
                "ports":["22/tcp","8888/http"], "mounts":{}, "startJupyter":True, "startSsh":True,
                "env":{"PUBLIC_KEY":public,"RUNPOD_DESKTOP_PAIRING":proof}}
     order["vram_gb"] = selected.memory

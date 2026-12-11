@@ -32,7 +32,7 @@ class RentalGuide(Gtk.Box):
         self.start_button.connect("clicked", self.start)
         self.append(self.start_button)
         self.dismiss = Gtk.Button(label="スキップ", valign=Gtk.Align.CENTER)
-        self.dismiss.set_tooltip_text("メニューの「初めてGPUを借りる」から再表示できます。")
+        self.dismiss.set_tooltip_text("閉じた案内は、もう出しません。")
         self.dismiss.connect("clicked", lambda _: self.set_mode("off"))
         self.append(self.dismiss)
         self.refresh()
@@ -73,14 +73,14 @@ class RentalGuide(Gtk.Box):
     def current_step(self):
         w = self.manager
         page = w.stack.get_visible_child_name()
-        if page == "console" and w.console_return == "market":
-            return "残高を準備する", "支払いはRunPodの公式画面で行います。終わったら右上の「残高を再確認して戻る」を押してください。"
-        if page == "console" and w.console_return == "account":
-            return "自分のRunPodに接続する", "公式画面で手続きを済ませたら「接続設定に戻る」を押してください。"
+        if w.console_open() and w.console_return == "market":
+            return "残高を準備する", "支払いは別の窓に開いたRunPodの公式画面で行います。終わったらその窓の右上の「残高を再確認して閉じる」を押してください。"
+        if w.console_open() and w.console_return == "account":
+            return "自分のRunPodに接続する", "別の窓の公式画面で手続きを済ませたら、その窓の「接続設定に戻る」を押してください。"
         if page == "account":
             return "自分のRunPodに接続する", w.account_page.guide_hint
         if not w.account_ready:
-            return "自分のRunPodに接続する", "「メニュー」から「RunPodの接続設定」を開いてください。"
+            return "自分のRunPodに接続する", "右上のメニュー（≡）から「RunPodの接続設定」を開いてください。"
         order = w.market.order or {}
         state = order.get("state")
         if state == "waiting":
@@ -91,9 +91,9 @@ class RentalGuide(Gtk.Box):
             return "自動停止を確認中", "「GPU一覧・予約」で停止の理由と結果を確認してください。"
         if state == "ready" and order.get("name") != self.previous_ready:
             if order.get("pod") and order["pod"] == gpu.target_settings().get("id"):
-                return READY_TITLE, "使い終わったら「メニュー」→「Podの電源・状態」→「停止」。" + BILLING_NOTICE
+                return READY_TITLE, "使い終わったら上の「電源・状態」→「停止」。" + BILLING_NOTICE
         if page != "market":
-            return "GPU一覧を開く", "「メニュー」→「GPU一覧・予約」で機種と1時間の料金を選べます。"
+            return "GPU一覧を開く", "上の「GPU一覧」で機種と1時間の料金を選べます。"
         if order.get("recovery") == "account":
             return "接続設定を確認する", "「接続設定を開く」でアカウントとキーの権限を確認してください。"
         if w.market.billing_bar.get_visible() and w.market.balance_loading:
@@ -102,4 +102,4 @@ class RentalGuide(Gtk.Box):
             return "残高を準備する", "「RunPodの支払い設定」で選んだGPUの1時間分の残高を用意し、「残高を再確認」を押してください。"
         if order.get("recovery") == "billing":
             return "支払い設定と料金を確認する", "「RunPodの支払い設定」で残高を確認できたら、予算に合うGPUをもう一度選んでください。"
-        return "GPUを選んで借りる", "「料金上限 / 時間」を選びます。上限内なら○は「今すぐ起動」、×は「予約して自動起動」。" + BILLING_NOTICE
+        return "GPUを選んで借りる", "「料金上限 / 時間」を選びます。上限内なら空きは「今すぐ起動」、満室は「予約」（空き次第自動で起動）。上限を超える機種は「確認して…」で料金を確かめてから借ります。" + BILLING_NOTICE

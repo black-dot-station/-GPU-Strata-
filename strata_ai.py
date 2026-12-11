@@ -1,55 +1,95 @@
-"""Run Inkling 2 Mini SQ-10 with the official Strata, on the selected Pod or on this PC, and connect this PC's Strata app.
+"""Qwen4-35B-A3B（huihui-ai の断る仕組みを外した版、UD-IQ3_XXS）を Strata で動かす。
 
-Everything Strata-specific is done by Strata's own tools, never re-implemented here:
-- where the model runs: the official install.sh (checksum and signed feed) and `strata launch`, which downloads the
-  engine and the model and starts the server on 127.0.0.1 with an API key;
-- on this PC: the official desktop app (AppImage, signature checked with the project's key), which gets an API
-  connection to that server. A Pod's server is reached through an SSH tunnel.
-The same worker script runs on both sides: over SSH on a Pod, with `sh -c` on this PC.
+動かす場所は2つ。どちらでも、このPCの http://127.0.0.1:<ポート>/ に同じ話しかける画面と同じ OpenAI 互換 API
+（/v1/chat/completions、キーなし）が出る。ポートとモデル名は、その人が Strata に登録した設定に合わせる。
+- このPCのGPU：Strata 公式の `strata models list` から、この GGUF（sha256 で確かめる）を「手元のファイル」として
+  登録した設定を探し、そこからプロファイルを作って `strata runtime start/stop` で動かす。台本やアイコンには頼らない。
+- 借りたGPU（RunPod）：Pod に Strata 公式の install.sh を入れ、同じ GGUF を Hugging Face から取って sha256 を照合し、
+  このPCの設定と同じ選び方で `strata launch --model-path` を立てる。このPCからは SSH のトンネルでつなぐ。
+
+コマンドとしても使える：python3 strata_ai.py status | find | start-local | stop-local
 """
-import base64
 import hashlib
-import http.client
 import json
+import os
 import re
-import socket
+import shlex
+import shutil
 import subprocess
-import tempfile
+import sys
 import threading
 import urllib.request
 from pathlib import Path
 
 import gpu
 
-# The one model offered. To change it, change these lines (names as `strata launch --family/--model` takes them).
-FAMILY, MODEL = 'inkling-2-mini', 'SQ-10'
-TITLE = 'Inkling 2 Mini SQ-10'
-SIZE = '約11 GB'                  # model 10.47 GB + DFlash 2 drafter 0.55 GB + picture reader 0.64 GB
-DISK_NEEDED = 16 * 10**9          # the files above, the engine and the Terminal, with room to spare
-MIN_VRAM_GB = 12                  # SQ-10 is made for a 12 GiB card (a smaller card runs it with part of it in RAM)
+# ---------------------------------------------------------------- the one model offered
 
-POD, LOCAL = 'pod', 'local'
+TITLE = 'Qwen4-35B-A3B 外した版（UD-IQ3_XXS）'
+SIZE = '約29.6 GB'
+REPO = 'huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF'
+MODEL_FOLDER = 'huihui-qwen4-35b-a3b-abliterated-UD-IQ3_XXS'
+FAMILY, BUILD = 'qwen4-35b-a3b', 'UD-IQ3_XXS'
+# (path in the repo, bytes, sha256). The first file is what tells this build from Unsloth's official one:
+# same name, same size and same GGUF header, only its sha256 differs.
+FILES = (
+    ('unsloth/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf', 17214963808,
+     '3a85f7f0f05de65cd2fded85d732eddeba26f4a8c5039ecc1ccc8911f3963834'),
+    ('unsloth/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf', 11520258240,
+     '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4'),
+    ('unsloth/mmproj-BF16.gguf', 902822144,
+     'db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e'),
+)
+
+# What a run config found on this PC sets; these defaults are used when there is none (a Pod-only user).
+DEFAULTS = {'id': 'qwen4-35b-a3b-custom-huihui-qwen4-abliterated-iq3xxs', 'label': 'huihui-qwen4-abliterated-iq3xxs',
+            'port': 8080, 'context': '32768', 'effort': 'high', 'mtp': 'off', 'kv': 'int8',
+            'config': None, 'folder': None, 'problem': None}
+MODEL_ID = LABEL = URL = API = LAUNCH = None
+PORT = 8080
+POD_PORT = 8080                   # the server's port on the Pod (only reachable through the tunnel)
+PROFILE_NAME = 'runpod-gpu-qwen4' # the Strata serving profile this app keeps pointed at the run config it found
+
+MIN_VRAM_GB = 16                  # a 16 GB card runs it with part of the experts in RAM
+DISK_NEEDED = 60 * 10**9          # GGUF 29.6 GB + Strata's prepared trunk 16 GB + pack, engine, picture reader
+MIN_DRIVER = (580, 65)            # the Qwen4 engine (strata-q4-lite) is a CUDA 13 build
+# The engine carries kernels for these compute capabilities only (sm_75, sm_86, sm_89, sm_120).
+ARCHS = ('7.5', '8.6', '8.7', '8.9', '12.0', '12.1')
+UNSUPPORTED = re.compile(r'A100|A800|A30\b|H100|H800|H200|GH200|B200|B300|GB200|V100|P100|P40|MIG', re.I)
+
+POD, LOCAL, APP = 'pod', 'local', 'app'
 WHERE_FILE = gpu.PROFILE / 'ai-where'
 OPTION = gpu.PROFILE / 'ai-auto.enabled'
-POD_PORT = 18697                  # a Pod's server listens on 127.0.0.1 only; this PC reaches it through SSH
-POD_WORK = '$HOME/.runpod-strata'
-LOCAL_WORK = gpu.PROFILE / 'strata-local'
-LOCAL_SHELL = ['sh', '-c']        # runs the Pod's commands on this PC
-
+HASHES = gpu.PROFILE / 'qwen4-file-check.json'   # sha256 of the user's first GGUF file, by path, size and time
+POD_WORK = '$HOME/.runpod-qwen4'
+OLD_POD_WORK = '$HOME/.runpod-strata'     # 1.9.x (Inkling) worker folder
 RELEASES = 'https://github.com/Niko1221/Strata/releases/latest/download/'
-# The desktop app's updater key (minisign key ID B6B0999905521F5E), from app/desktop/src-tauri/tauri.conf.json.
-APP_PUBLIC_KEY = 'RWReH1IFmZmwtsFEN47lNR7Ydjopit50vXlgKuSsdejJRnpqRLgtsEcJ'
-APP_FOLDER = Path.home() / 'Applications'
-LAUNCHER = Path.home() / '.local/share/applications/Strata.desktop'
+STRATA = '"$HOME/.local/bin/strata"'      # where the official installer puts it (on a Pod)
+LOCAL_SHELL = ['sh', '-c']
+APP_SESSION = Path.home() / '.strata/app-session.json'   # the Strata desktop app, when it is running
 CLIENT = {'Content-Type': 'application/json', 'X-Strata-Client': 'runpod-desktop'}
-STRATA = '"$HOME/.local/bin/strata"'
+
+
+def use(found):
+    """Make the module's names follow a run config (or the defaults)."""
+    global MODEL_ID, LABEL, PORT, URL, API, LAUNCH, FOUND
+    FOUND = found
+    MODEL_ID, LABEL, PORT = found['id'], found['label'], int(found['port'])
+    URL = f'http://127.0.0.1:{PORT}/'
+    API = URL + 'v1'
+    LAUNCH = (f'--family {FAMILY} --model {BUILD} --custom-label {shlex.quote(LABEL)} '
+              f'--context {shlex.quote(str(found["context"]))} --mtp {found["mtp"]} '
+              f'--effort {shlex.quote(found["effort"])} --kv {shlex.quote(found["kv"])}')
+
+
+use(dict(DEFAULTS))
 
 
 def where():
     try:
         return LOCAL if WHERE_FILE.read_text().strip() == LOCAL else POD
     except OSError:
-        return POD
+        return LOCAL
 
 
 def save_where(value):
@@ -57,7 +97,374 @@ def save_where(value):
     gpu.atomic_write(WHERE_FILE, value)
 
 
-def worker(work, port):
+def gpu_ok(name, memory):
+    """Whether a RunPod GPU type can run the model: False, or True (None when the memory is unknown)."""
+    if not name.upper().startswith('NVIDIA') or UNSUPPORTED.search(name):
+        return False
+    return None if memory is None else memory >= MIN_VRAM_GB
+
+
+# ---------------------------------------------------------------- finding the user's own setup (Strata's tools)
+
+def strata_cli():
+    found = shutil.which('strata')
+    local = Path.home() / '.local/bin/strata'
+    return found or (str(local) if local.exists() else None)
+
+
+def strata_json(*args, timeout=90):
+    """Run a `strata ... --json` command and return its JSON (ok or not)."""
+    cli = strata_cli()
+    if not cli:
+        raise FileNotFoundError('このPCに Strata が入っていません。')
+    result = subprocess.run([cli, *args, '--json'], capture_output=True, text=True, errors='replace',
+                            timeout=timeout, env=gpu.child_env(), stdin=subprocess.DEVNULL)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError(f'strata {" ".join(args)} が答えませんでした。'
+                           + (result.stderr or result.stdout).strip()[-200:]) from None
+
+
+def file_sha(path):
+    """sha256 of one big file, remembered by path, size and change time (the first look reads 17 GB: ~10 s)."""
+    stat = path.stat()
+    key = f'{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}'
+    try:
+        known = json.loads(HASHES.read_text())
+    except (OSError, ValueError):
+        known = {}
+    if key not in known:
+        with open(path, 'rb') as handle:
+            known = {k: v for k, v in known.items() if not k.startswith(f'{path.resolve()}|')}
+            known[key] = hashlib.file_digest(handle, 'sha256').hexdigest()
+        HASHES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        gpu.atomic_write(HASHES, json.dumps(known))
+    return known[key]
+
+
+def args_value(args, flag, default):
+    try:
+        return str(args[args.index(flag) + 1])
+    except (ValueError, IndexError):
+        return default
+
+
+def read_config(row):
+    """A run config of Strata's `models list` -> this app's settings, or None when it is not this model."""
+    if not row.get('custom') or row.get('base_family') != FAMILY or str(row.get('base_model', '')).upper() != BUILD:
+        return None
+    config = Path(row['source_config'])
+    data = json.loads(config.read_text())
+    source = Path(data.get('custom_source') or data.get('own_gguf_dir') or '')
+    folder = source if source.is_dir() else source.parent
+    name, size, sha = FILES[0][0].rsplit('/', 1)[1], FILES[0][1], FILES[0][2]
+    first = folder / name
+    if not first.is_file() or first.stat().st_size != size:
+        return {'problem': f'{folder} に {name} が見つかりません（Strata に登録した GGUF が動かされたかもしれません）。'}
+    if file_sha(first) != sha:
+        return {'problem': f'{folder} の GGUF は huihui-ai の外した版ではありません（sha256 が違います。Unsloth の公式版かもしれません）。'}
+    args = [str(a) for a in data.get('args') or []]
+    return {'id': row['id'], 'label': row.get('display_name') or row.get('name') or row['id'],
+            'port': int(data.get('port') or 8080), 'config': str(config), 'folder': str(folder),
+            'context': args_value(args, '--max-context', DEFAULTS['context']),
+            'effort': str(data.get('effort') or DEFAULTS['effort']),
+            'mtp': 'on' if data.get('mtp') else 'off',
+            'kv': args_value(args, '--kv', DEFAULTS['kv']), 'problem': None}
+
+
+def find():
+    """Look for this model among the run configs Strata has on this PC, and use the one found.
+
+    Returns the settings; 'problem' says why this PC cannot run it (the Pod still works with the defaults)."""
+    found, problems = None, []
+    try:
+        listing = strata_json('models', 'list', '--installed')
+        for row in listing.get('models') or []:
+            try:
+                result = read_config(row)
+            except (OSError, ValueError, KeyError) as error:
+                result = {'problem': f'{row.get("source_config")} を読めません（{error}）。'}
+            if result is None:
+                continue
+            if result['problem']:
+                problems.append(result['problem'])
+            elif found is None or health_of(result['port']).get('model') == result['id']:
+                found = result
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        problems.append(str(error))
+    if found is None:
+        found = dict(DEFAULTS)
+        found['problem'] = (problems[0] if problems else
+                            f'このPCの Strata に {TITLE} が登録されていません。「使えるようにする」で、'
+                            f'Strata・GGUF（{SIZE}）・登録までまとめて用意できます（借りたGPUはこのままで使えます）。')
+    use(found)
+    return found
+
+
+
+# ---------------------------------------------------------------- what serves 127.0.0.1:<port>
+
+def health_of(port, timeout=2):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=timeout) as response:
+            return json.load(response) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def health(timeout=2):
+    """The server's /health, or None when nothing answers."""
+    return health_of(PORT, timeout) or None
+
+
+def processes():
+    for entry in Path('/proc').iterdir():
+        if entry.name.isdigit():
+            try:
+                argv = (entry / 'cmdline').read_bytes().decode(errors='replace').split('\0')
+            except OSError:
+                continue
+            if argv and argv[0]:
+                yield int(entry.name), argv
+
+
+def listener(port):
+    """The PID listening on 127.0.0.1:<port> or any address, or None."""
+    inodes = set()
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        try:
+            rows = Path(table).read_text().split('\n')[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) > 9 and cols[3] == '0A' and int(cols[1].rsplit(':', 1)[1], 16) == port:
+                inodes.add(f'socket:[{cols[9]}]')
+    if not inodes:
+        return None
+    for pid, _ in processes():
+        try:
+            for fd in Path(f'/proc/{pid}/fd').iterdir():
+                if os.readlink(fd) in inodes:
+                    return pid
+        except OSError:
+            continue
+    return None
+
+
+def is_strata_server(argv):
+    """Strata's server, however it was started: the run script, `strata runtime`, `strata launch` or `strata serve`."""
+    return (any(a.endswith('serve/server.py') for a in argv) or 'serve.server' in argv
+            or (Path(argv[0]).name == 'strata' and 'serve' in argv))
+
+
+def local_pids():
+    """This PC's Strata servers for the model: started from its run config (any way), or serving it on the port."""
+    pids = [pid for pid, argv in processes() if is_strata_server(argv) and FOUND['config'] and FOUND['config'] in argv]
+    owner = listener(PORT)
+    if owner and owner not in pids and (health() or {}).get('model') == MODEL_ID:
+        try:
+            argv = (Path(f'/proc/{owner}/cmdline').read_bytes().decode(errors='replace').split('\0'))
+            if is_strata_server(argv):
+                pids.append(owner)
+        except OSError:
+            pass
+    return pids
+
+
+def tunnel_pids():
+    """SSH tunnels that bring a Pod's server to this PC's port."""
+    forward = f'127.0.0.1:{PORT}:127.0.0.1:{POD_PORT}'
+    return [pid for pid, argv in processes() if Path(argv[0]).name == 'ssh' and forward in argv]
+
+
+def app_request(path, body=None, timeout=3):
+    session = json.loads(APP_SESSION.read_text())
+    request = urllib.request.Request(f'http://127.0.0.1:{int(session["port"])}{path}', headers=CLIENT,
+                                     data=json.dumps(body).encode() if body is not None else None)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def app_model():
+    """The model the Strata desktop app runs itself, or None (also when the app is not running)."""
+    try:
+        status = app_request('/api/engine/status', timeout=2)
+        return status.get('modelId') if status.get('running') else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def status():
+    """{'where': 'local' | 'pod' | 'app' | 'other' | None, 'loaded': bool, 'model': str or None}."""
+    info = health()
+    model = info.get('model') if info else None
+    if tunnel_pids():
+        place = POD
+    elif model == MODEL_ID or local_pids():
+        place = LOCAL
+    elif info is not None:
+        place = 'other'
+    elif APP_SESSION.exists() and app_model() == MODEL_ID:
+        place = APP
+    else:
+        place = None
+    loaded = bool(info and info.get('loaded') and (model == MODEL_ID or (place == POD and str(model).startswith(FAMILY))))
+    return {'where': place, 'loaded': loaded, 'model': model}
+
+
+def describe(state, pod_label=''):
+    if state['where'] == LOCAL:
+        return '○　このPCのGPUで動いています' if state['loaded'] else '…　このPCのGPUで読み込んでいます'
+    if state['where'] == POD:
+        place = f'借りたGPU（{pod_label}）' if pod_label else '借りたGPU（RunPod）'
+        return f'○　{place}で動いています' if state['loaded'] else f'…　{place}につないでいます'
+    if state['where'] == APP:
+        return f'△　Strataアプリの中で動いています（{PORT}番では話せません）'
+    if state['where'] == 'other':
+        return f'{PORT}番を別のもの（{state["model"] or "不明"}）が使っています'
+    return '止まっています'
+
+
+def wait_ready(stop, notify, seconds):
+    """Wait until /health reports the model loaded. Returns True, or False when stopped or out of time."""
+    for _ in range(int(seconds / 2)):
+        if status()['loaded']:
+            return True
+        notify(f'{TITLE}を読み込んでいます。')
+        if stop.wait(2):
+            return False
+    return False
+
+
+# ---------------------------------------------------------------- this PC
+
+def local_free_vram():
+    """Free graphics memory in GB, or None when it cannot be read (not an NVIDIA card, for example)."""
+    try:
+        result = subprocess.run(['nvidia-smi', '--query-gpu=memory.total,memory.used', '--format=csv,noheader,nounits'],
+                                capture_output=True, text=True, timeout=15)
+        total, used = (float(x) for x in result.stdout.split('\n')[0].split(','))
+        return (total - used) / 1024
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def local_gpu_name():
+    try:
+        result = subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+                                capture_output=True, text=True, timeout=15)
+        return result.stdout.split('\n')[0].strip() or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def ensure_profile(found):
+    """Keep this app's Strata profile pointed at the run config found, on 127.0.0.1 and its own port."""
+    shown = strata_json('profile', 'show', PROFILE_NAME)
+    if shown.get('profile', {}).get('source_config') != found['config']:
+        if 'profile' in shown:
+            answer = strata_json('profile', 'use-config', '--from-config', found['config'], PROFILE_NAME)
+        else:
+            answer = strata_json('profile', 'create', '--from-config', found['config'], PROFILE_NAME)
+        if not answer.get('ok'):
+            raise RuntimeError('Strata のプロファイルを作れませんでした。' + str(answer.get('error', ''))[:200])
+        shown = strata_json('profile', 'show', PROFILE_NAME)
+    overrides = shown.get('profile', {}).get('overrides', {})
+    if overrides.get('host') != '127.0.0.1' or overrides.get('port') != found['port']:
+        answer = strata_json('profile', 'set', PROFILE_NAME, 'host=127.0.0.1', f'port={found["port"]}')
+        if not answer.get('ok'):
+            raise RuntimeError('Strata のプロファイルを設定できませんでした。' + str(answer.get('error', ''))[:200])
+
+
+def start_local(notify=lambda message: None, stop=None):
+    """Start this PC's Qwen4 with Strata's own `runtime start` and wait until it answers."""
+    stop = stop or threading.Event()
+    found = find()
+    if found['problem']:
+        raise RuntimeError(found['problem'])
+    state = status()
+    if state['where'] == POD:
+        raise RuntimeError('いまは借りたGPUにつながっています。先に「止める」で切ってください。')
+    if state['where'] == 'other':
+        raise RuntimeError(f'{PORT}番を別のもの（{state["model"] or "不明"}）が使っているので起動できません。')
+    if state['where'] == APP:
+        raise RuntimeError('Strataアプリが同じモデルを読み込んでいます。「止める」でStrataアプリのモデルを止めてから起動してください。')
+    if state['where'] != LOCAL:
+        free = local_free_vram()
+        if free is not None and free < 6:
+            raise RuntimeError(f'このPCのGPUの空きが{free:.1f} GBしかありません。ほかのAIを止めてから起動してください。')
+        if free is not None and free < 14:
+            notify(f'GPUの空きが{free:.0f} GBなので、全部をGPUに載せられず遅くなるかもしれません（ほかのAIが動いています）。')
+        notify(f'このPCのGPUで{TITLE}を起動しています（初めは数分、2回目からは30秒ほど）。')
+        ensure_profile(found)
+        answer = strata_json('runtime', 'start', '--profile', PROFILE_NAME, timeout=120)
+        if not answer.get('ok') and not status()['where']:
+            raise RuntimeError('strata runtime start が失敗しました。' + str(answer.get('error', answer))[:240])
+    if not wait_ready(stop, notify, 600):
+        if stop.is_set():
+            return False
+        raise RuntimeError('10分待っても読み込みが終わりませんでした。`strata logs` で記録を見られます。')
+    return True
+
+
+def stop_local():
+    """Stop this PC's Qwen4 however it was started, which frees the card's memory. Returns whether one ran."""
+    if FOUND['config'] is None:
+        find()
+    stopped = False
+    try:
+        if strata_json('runtime', 'status', '--profile', PROFILE_NAME).get('state') not in (None, 'stopped'):
+            strata_json('runtime', 'stop', '--profile', PROFILE_NAME, timeout=120)
+            stopped = True
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+    for attempt in range(40):
+        pids = local_pids()
+        if not pids:
+            break
+        stopped = True
+        if attempt in (0, 10):   # started another way (the run script, `strata launch`, an icon): end the server
+            for pid in pids:
+                try:
+                    os.kill(pid, 15)
+                except ProcessLookupError:
+                    pass
+        threading.Event().wait(.5)
+    else:
+        raise RuntimeError('このPCの Qwen4 が止まりませんでした。')
+    if APP_SESSION.exists() and app_model() == MODEL_ID:
+        app_request('/api/engine/stop', {}, timeout=60)
+        stopped = True
+    return stopped
+
+
+def open_chat():
+    subprocess.Popen(['xdg-open', URL], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, env=gpu.child_env())
+
+
+# ---------------------------------------------------------------- a Pod over SSH
+
+def worker(work):
+    """The script that runs on the Pod: Strata, the GGUF (sha256 checked), then `strata launch`."""
+    folder = f'{work}/{MODEL_FOLDER}'
+    fetch = []
+    for path, size, sha in FILES:
+        name = path.rsplit('/', 1)[1]
+        url = f'https://huggingface.co/{REPO}/resolve/main/{path}'
+        fetch.append(f"""if [ ! -e "{folder}/{name}.ok" ]; then
+  stage download
+  if [ "$(stat -c %s "{folder}/{name}" 2>/dev/null || echo 0)" != {size} ]; then
+    curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 -C - -o "{folder}/{name}" {shlex.quote(url)} \\
+      || fail "{name} を Hugging Face から取れませんでした。"
+  fi
+  stage verify
+  echo "{sha}  {folder}/{name}" | sha256sum -c --status || {{ rm -f "{folder}/{name}"; fail "{name} の sha256 が合いません。"; }}
+  : > "{folder}/{name}.ok"
+fi""")
+    downloads = '\n'.join(fetch)
     return f"""set -u
 umask 077
 cd "{work}"
@@ -66,139 +473,33 @@ flock -n 9 || exit 0
 stage() {{ printf '%s\\n' "$1" > stage.tmp && mv stage.tmp stage; }}
 fail() {{ stage failed; printf '%s\\n' "$1" > error; exit 1; }}
 rm -f error
-[ -s key ] || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > key
-STRATA_KEY=$(cat key); export STRATA_KEY
 if [ ! -x {STRATA} ]; then
   stage install
-  curl -fsSL --connect-timeout 15 --max-time 120 {RELEASES}install.sh -o install.sh || fail "公式インストーラーを取得できませんでした。"
-  sh install.sh || fail "公式インストーラーが失敗しました。"
+  curl -fsSL --connect-timeout 15 --max-time 120 {RELEASES}install.sh -o install.sh || fail "Strata の公式インストーラーを取得できませんでした。"
+  sh install.sh || fail "Strata の公式インストーラーが失敗しました。"
+else
+  stage update
+  {STRATA} update --yes --stop-model --quiet 9>&- || true
 fi
+if [ -d "{OLD_POD_WORK}" ]; then
+  {STRATA} launch --stop --yes >/dev/null 2>&1
+  rm -rf "{OLD_POD_WORK}"
+fi
+mkdir -p "{folder}"
+{downloads}
 stage launch
-{STRATA} launch --family {FAMILY} --model {MODEL} --yes --no-tui \\
-  --access local --port {port} --api-key-env STRATA_KEY || fail "strata launch が失敗しました。"
+{STRATA} launch {LAUNCH} --model-path "{folder}" --yes --no-tui --restart \\
+  --access local --port {POD_PORT} 9>&- || fail "strata launch が失敗しました。"
 stage done
 """
 
 
-STAGES = {'install': '公式インストーラーでStrataを入れています。',
-          'launch': f'公式の strata launch でエンジンと{TITLE}（{SIZE}）を準備しています。'}
+STAGES = {'install': '公式インストーラーで Strata を入れています。',
+          'update': 'Pod に前から入っている Strata を最新にしています。',
+          'download': f'Hugging Face から {TITLE}（{SIZE}）を取っています。',
+          'verify': 'ダウンロードしたファイルの sha256 を確かめています。',
+          'launch': 'strata launch で Qwen4 用エンジンを用意して起動しています（初回はモデルの下ごしらえに数分かかります）。'}
 
-
-def request(port, path, body=None, *, key=None, method=None, timeout=10):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
-    try:
-        headers = dict(CLIENT, **({'Authorization': 'Bearer ' + key} if key else {}))
-        conn.request(method or ('POST' if body is not None else 'GET'), path,
-                     json.dumps(body).encode() if body is not None else None, headers)
-        res = conn.getresponse()
-        data = res.read()
-        if res.status >= 300:
-            raise RuntimeError(f'Strata HTTP {res.status}')
-        return json.loads(data)
-    finally:
-        conn.close()
-
-
-# ---------------------------------------------------------------- this PC's official app
-
-def app_port():
-    """The running desktop app's local port, or an exception."""
-    session = json.loads((Path.home() / '.strata/app-session.json').read_text())
-    port = int(session['port'])
-    if not request(port, '/api/health', timeout=2).get('ok'):
-        raise ValueError('Strataアプリの応答を確認できませんでした。')
-    return port
-
-
-def minisign_verify(public_key, signature_text, data):
-    """Check a minisign (Tauri updater) signature. Raises on any mismatch."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    pk = base64.b64decode(public_key)
-    lines = signature_text.strip().splitlines()
-    sig = base64.b64decode(lines[1])
-    if pk[:2] != b'Ed' or sig[2:10] != pk[2:10]:
-        raise ValueError('Strataの署名の鍵が一致しません。')
-    key = Ed25519PublicKey.from_public_bytes(pk[10:42])
-    key.verify(sig[10:74], hashlib.blake2b(data, digest_size=64).digest() if sig[:2] == b'ED' else data)
-    trusted = lines[2].removeprefix('trusted comment: ')
-    key.verify(base64.b64decode(lines[3]), sig[10:74] + trusted.encode())
-
-
-def install_app(notify):
-    """Download the latest official AppImage, check its signature and register it in the app list."""
-    with urllib.request.urlopen(RELEASES + 'latest.json', timeout=20) as response:
-        feed = json.load(response)['platforms']['linux-x86_64']
-    name = feed['url'].rsplit('/', 1)[1]
-    if not re.fullmatch(r'Strata-[0-9.]+-linux-x86_64\.AppImage', name) or not feed['url'].startswith(RELEASES):
-        raise ValueError('Strataの配布情報が想定と違います。')
-    APP_FOLDER.mkdir(exist_ok=True)
-    target = APP_FOLDER / name
-    if not target.exists():
-        notify(f'Strataアプリ（{name}）をダウンロードしています。')
-        with tempfile.NamedTemporaryFile(dir=APP_FOLDER, delete=False) as temp:
-            pending = Path(temp.name)
-        try:
-            subprocess.run(['curl', '-fsSL', '--retry', '2', '-o', str(pending), feed['url']], check=True, timeout=1800)
-            data = pending.read_bytes()
-            if hashlib.sha256(data).hexdigest() != feed['sha256']:
-                raise ValueError('Strataアプリのダウンロードが壊れています。')
-            minisign_verify(APP_PUBLIC_KEY, base64.b64decode(feed['signature']).decode(), data)
-            pending.chmod(0o755)
-            pending.replace(target)
-        finally:
-            pending.unlink(missing_ok=True)
-    LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
-    gpu.atomic_write(LAUNCHER, '[Desktop Entry]\nType=Application\nName=Strata\nComment=Local AI, tuned to one model.\n'
-                     f'Exec={target}\nIcon=strata-desktop\nStartupWMClass=strata-desktop\nCategories=Development;\nTerminal=false\n')
-    LAUNCHER.chmod(0o644)
-    subprocess.run(['update-desktop-database', str(LAUNCHER.parent)], capture_output=True, timeout=20)
-
-
-def show_app():
-    """Start the official app, or bring its window up (a second start of the AppImage focuses the running one)."""
-    subprocess.Popen(['gtk-launch', LAUNCHER.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, env=gpu.child_env())
-
-
-def open_app(notify=lambda message: None):
-    """Start the official app if it is not running and return its port."""
-    try:
-        return app_port()
-    except (OSError, RuntimeError, ValueError, KeyError):
-        pass
-    if not LAUNCHER.exists():
-        install_app(notify)
-    notify('Strataアプリを起動しています。')
-    show_app()
-    for _ in range(75):
-        threading.Event().wait(.4)
-        try:
-            return app_port()
-        except (OSError, RuntimeError, ValueError, KeyError):
-            pass
-    raise RuntimeError('Strataアプリの起動を確認できませんでした。')
-
-
-def register(host, port, key, label, card):
-    """Save (or update) the app's API connection to a server, with the models the server reports.
-
-    The label is fixed per place (one for every Pod, one for this PC), so renting another Pod updates the
-    same connection instead of leaving one behind for each Pod."""
-    listing = request(port, '/v1/models', key=key, timeout=8).get('data') or []
-    models = [{'id': m['id'], 'name': f"{m['id']} · {card}"} for m in listing if isinstance(m.get('id'), str)]
-    if not models:
-        raise ValueError('サーバーがモデルを返していません。')
-    rows = request(host, '/api/model-providers')['connections']
-    saved = next((c for c in rows if c.get('name') == label), None)
-    body = {'kind': 'custom', 'name': label, 'baseUrl': f'http://127.0.0.1:{port}/v1', 'protocol': 'openai-chat',
-            'apiKey': key, 'models': models}
-    if saved:
-        body['id'] = saved['id']
-    request(host, '/api/model-providers', body)
-    return label
-
-
-# ---------------------------------------------------------------- where the model runs (a Pod over SSH, or this PC)
 
 def run(shell, command, *, input=None, timeout=20):
     result = subprocess.run(shell + [command], input=input, capture_output=True, timeout=timeout)
@@ -207,28 +508,38 @@ def run(shell, command, *, input=None, timeout=20):
     return result
 
 
-def preflight(shell, place):
-    """An NVIDIA card and room for the model. Returns the card's name and its free graphics memory in GB."""
-    result = run(shell, 'nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader,nounits | head -1; '
-                        'mkdir -p "$HOME" && df -B1 --output=avail "$HOME" | tail -1', timeout=25)
+def preflight(shell):
+    """A card the Qwen4 engine runs on, a new enough driver and room for the files. Returns the card's name."""
+    result = run(shell, 'nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv,noheader,nounits'
+                        f' | head -1; mkdir -p "{POD_WORK}" && df -B1 --output=avail "{POD_WORK}" | tail -1; '
+                        f'du -sb "{POD_WORK}/{MODEL_FOLDER}" 2>/dev/null | cut -f1', timeout=25)
     lines = result.stdout.decode(errors='replace').split('\n')
     card = lines[0].strip()
-    if not card or 'failed' in card.lower() or card.count(',') < 2:
-        raise ValueError(f'{place}でNVIDIAのGPUを確認できませんでした。')
-    name, vram, used = card.rsplit(',', 2)
+    if not card or 'failed' in card.lower() or card.count(',') < 3:
+        raise ValueError('PodでNVIDIAのGPUを確認できませんでした。')
+    name, vram, cap, driver = (part.strip() for part in card.rsplit(',', 3))
+    if cap not in ARCHS or UNSUPPORTED.search(name):
+        raise ValueError(f'{name}（compute {cap}）は Strata の Qwen4 用エンジンが対応していません。'
+                         'RTX 4090・5090、L4・L40S、RTX A6000・PRO 6000 などを選んでください。')
     if float(vram) / 1024 < MIN_VRAM_GB - .5:
-        raise ValueError(f'{TITLE}にはVRAM {MIN_VRAM_GB} GB以上のNVIDIA GPUが要ります（{name.strip()}は{float(vram) / 1024:.0f} GB）。')
+        raise ValueError(f'{TITLE}にはVRAM {MIN_VRAM_GB} GB以上が要ります（{name}は{float(vram) / 1024:.0f} GB）。')
+    version = tuple(int(x) for x in re.findall(r'\d+', driver)[:2])
+    if version < MIN_DRIVER:
+        raise ValueError(f'Podのドライバー {driver} では Qwen4 用エンジン（CUDA 13）が動きません。'
+                         f'{MIN_DRIVER[0]}.{MIN_DRIVER[1]} 以上のPodが要ります。')
     free = int(lines[1].strip()) if len(lines) > 1 and lines[1].strip().isdigit() else 0
-    if free < DISK_NEEDED:
-        raise ValueError(f'{place}のディスク空きが{free / 1e9:.0f} GBで、{TITLE}（{SIZE}）と動かす部品を置けません。')
-    return name.strip().removeprefix('NVIDIA ').removeprefix('GeForce '), (float(vram) - float(used)) / 1024
+    have = int(lines[2].strip()) if len(lines) > 2 and lines[2].strip().isdigit() else 0
+    if free + have < DISK_NEEDED:
+        raise ValueError(f'Podのディスク空きが{free / 1e9:.0f} GBで、{TITLE}（{SIZE}）と下ごしらえの分を置けません。'
+                         'ディスク100 GBで借り直してください。')
+    return name.removeprefix('NVIDIA ').removeprefix('GeForce ')
 
 
-def start(shell, work, port):
+def start(shell, work):
     """Start (or rejoin) the worker. It holds a lock, so a second start does nothing."""
     command = (f'umask 077 && mkdir -p "{work}" && cd "{work}" && cat > worker.sh && '
                '{ setsid nohup sh worker.sh </dev/null >>worker.log 2>&1 & echo $! > worker.pid; }')
-    result = run(shell, command, input=worker(work, port).encode(), timeout=20)
+    result = run(shell, command, input=worker(work).encode(), timeout=20)
     if result.returncode:
         raise RuntimeError('準備を開始できませんでした。' + result.stderr.decode(errors='replace')[-200:])
 
@@ -241,7 +552,7 @@ def last_line(log):
 
 
 def progress(shell, work):
-    """(stage, detail) from the worker: install, launch, done, failed, or stopped (worker gone early)."""
+    """(stage, detail) from the worker: install, download, verify, launch, done, failed, or stopped."""
     result = run(shell, f'cd "{work}" 2>/dev/null || exit 4; cat stage 2>/dev/null; echo; cat error 2>/dev/null; echo "--"; '
                         'tail -c 4000 worker.log 2>/dev/null; echo; flock -n worker.lock true && echo "#idle"', timeout=15)
     if result.returncode == 4:
@@ -258,79 +569,25 @@ def progress(shell, work):
     return stage or 'install', last_line(log)
 
 
-def server_key(shell, work):
-    key = run(shell, f'cat "{work}/key"', timeout=12).stdout.decode().strip()
-    if not re.fullmatch(r'[0-9a-f]{48}', key):
-        raise ValueError('サーバーのAPIキーを読めませんでした。')
-    return key
+def tunnel_command(ssh):
+    return [*ssh[:-1], '-oExitOnForwardFailure=yes', '-N', '-L', f'127.0.0.1:{PORT}:127.0.0.1:{POD_PORT}', ssh[-1]]
 
 
-def saved_port(path):
-    """A fixed local port, so the app's saved connection keeps working after a reconnect."""
-    try:
-        port = int(path.read_text())
-        if 1024 <= port <= 65535:
-            return port
-    except (OSError, ValueError):
-        pass
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
-    gpu.atomic_write(path, str(port))
-    return port
+def tunnel(ssh):
+    return subprocess.Popen(tunnel_command(ssh), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
 
 
-def tunnel(ssh, port):
-    return subprocess.Popen([*ssh[:-1], '-oExitOnForwardFailure=yes', '-N',
-                             '-L', f'127.0.0.1:{port}:127.0.0.1:{POD_PORT}', ssh[-1]],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def port_free(port):
-    with socket.socket() as probe:
-        # Connections of a server stopped a moment ago linger in TIME_WAIT; only a listening program makes the port taken.
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            probe.bind(('127.0.0.1', port))
-            return True
-        except OSError:
-            return False
-
-
-def local_port():
-    """This PC's server port: the saved one while it is free or still our server, else a new one."""
-    path = gpu.PROFILE / 'strata-local-port'
-    port = saved_port(path)
-    if port_free(port):
-        return port
-    try:
-        request(port, '/v1/models', key=(LOCAL_WORK / 'key').read_text().strip(), timeout=5)
-        return port
-    except (OSError, RuntimeError, ValueError):
-        path.unlink(missing_ok=True)  # another program took it
-        return saved_port(path)
-
-
-def local_running():
-    """The port of the server `strata launch` runs on this PC, or None."""
-    result = run(LOCAL_SHELL, f'[ -x {STRATA} ] || exit 3; {STRATA} launch --status --output json', timeout=30)
-    try:
-        # The JSON is the first line; a human-readable summary follows it.
-        running = json.loads(result.stdout.decode(errors='replace').partition('\n')[0]).get('running') or []
-    except ValueError:
-        return None
-    return next((r.get('port') for r in running if r.get('state') == 'ready'), None)
-
-
-def stop_local():
-    """Stop this PC's preparation (the worker and the strata launch it runs) and the server it started."""
-    result = run(LOCAL_SHELL, f'cd "{LOCAL_WORK}" 2>/dev/null && [ -s worker.pid ] && p=$(cat worker.pid) && '
-                              'ps -o args= -p "$p" | grep -q "sh worker.sh" && pkill -TERM -s "$p"; '
-                              'rm -f worker.pid stage; '
-                              f'[ -x {STRATA} ] || exit 0; {STRATA} launch --stop --yes', timeout=60)
-    if result.returncode:
-        raise RuntimeError(last_line(result.stdout.decode(errors='replace') + result.stderr.decode(errors='replace'))
-                           or 'このPCのAIを止められませんでした。')
+def free_port(notify):
+    """Make this PC's port free for the tunnel: stop this PC's own Qwen4, refuse anything else."""
+    state = status()
+    if state['where'] in (LOCAL, APP):
+        notify('preparing', f'このPCで動いている Qwen4 を止めます（{PORT}番を借りたGPUにつなぐため）。')
+        stop_local()
+    elif state['where'] == 'other':
+        raise RuntimeError(f'{PORT}番を別のもの（{state["model"] or "不明"}）が使っているので、借りたGPUにつなげません。')
+    elif state['where'] == POD:
+        raise RuntimeError(f'ほかのトンネルがすでに{PORT}番を借りたGPUにつないでいます。')
 
 
 class Stop(threading.Event):
@@ -355,27 +612,21 @@ class Stop(threading.Event):
                     process.terminate()
 
 
-def connect(stop, notify, pod=None, ssh=None, folder=None):
-    """Prepare the model with the official tools, then keep the app's connection to it open until stopped.
+def connect(stop, notify, pod, ssh):
+    """Prepare the model on a Pod, then keep this PC's port tunnelled to it until stopped.
 
-    With a pod (and its ssh command and settings folder) it runs there, else on this PC.
     notify(stage, message): stage is 'preparing', 'ready' or 'failed'."""
-    local = pod is None
-    shell, work = (LOCAL_SHELL, str(LOCAL_WORK)) if local else (ssh, POD_WORK)
-    place = 'このPC' if local else 'Pod'
-    current = (lambda: not stop.is_set()) if local else \
-        (lambda: not stop.is_set() and gpu.target_settings().get('id') == pod)
+    shell, work = ssh, POD_WORK
+    current = lambda: not stop.is_set() and gpu.target_settings().get('id') == pod
     forward = None
     try:
-        card, free = preflight(shell, place)
-        label, card = ('このPC', f'このPC · {card}') if local else ('RunPod（借りたGPU）', f'RunPod {card} · {pod}')
-        if local and free < MIN_VRAM_GB - 1 and not local_running():
-            notify('warning', f'このPCのGPUは空きが{free:.0f} GBです。ほかのAI（ComfyUIなど）を止めると、'
-                              f'{TITLE}を全部GPUに載せられて速くなります。')
-        port = local_port() if local else saved_port(folder / 'strata-port')
-        start(shell, work, port if local else POD_PORT)
+        card = preflight(shell)
+        label = f'RunPod {card} · {pod}'
+        if not current():
+            return
+        start(shell, work)
         stop.wait(2)  # let the worker take its lock before the first look
-        key, ready, misses = None, False, 0
+        ready, misses = False, 0
         while current():
             try:
                 stage, detail = progress(shell, work)
@@ -384,27 +635,28 @@ def connect(stop, notify, pod=None, ssh=None, folder=None):
                     return
                 if stage == 'stopped':
                     # The worker ended early (the Pod restarted, for example): start it again.
-                    start(shell, work, port if local else POD_PORT)
+                    start(shell, work)
                     notify('preparing', '準備をやり直しています。')
                 elif stage != 'done':
                     notify('preparing', STAGES.get(stage, '準備しています。') + (f'\n{detail[-160:]}' if detail else ''))
                 else:
-                    key = key or server_key(shell, work)
-                    if not local and (forward is None or forward.poll() is not None):
-                        forward = tunnel(ssh, port)
+                    if forward is None or forward.poll() is not None:
+                        free_port(notify)
+                        forward = tunnel(ssh)
                         stop.attach(forward)
                         ready = False
                         if stop.wait(1.5):
                             break
                         if forward.poll() is not None:
-                            raise ConnectionError('SSHの転送を開始できませんでした。')
-                    if not ready:
-                        notify('preparing', 'このPCのStrataアプリに接続を登録しています。')
-                        host = open_app(lambda message: notify('preparing', message))
-                        ready = bool(register(host, port, key, label, card))
+                            raise ConnectionError('SSHのトンネルを開けませんでした。')
+                    state = health(timeout=8)
+                    if not state or not str(state.get('model')).startswith(FAMILY):
+                        raise ConnectionError('トンネルの先のサーバーが答えません。')
+                    if not state.get('loaded'):
+                        notify('preparing', f'借りたGPUで{TITLE}を読み込んでいます。')
+                    elif not ready:
+                        ready = True
                         notify('ready', label)
-                    else:
-                        request(port, '/v1/models', key=key, timeout=8)
                     misses = 0
             except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                 ready = False
@@ -414,7 +666,7 @@ def connect(stop, notify, pod=None, ssh=None, folder=None):
                     # that still serves and starts the server again if it is gone.
                     try:
                         run(shell, f'rm -f "{work}/stage"', timeout=12)
-                        start(shell, work, port if local else POD_PORT)
+                        start(shell, work)
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
                 notify('preparing', f'接続を確認しています。{error}'[:200])
@@ -428,3 +680,32 @@ def connect(stop, notify, pod=None, ssh=None, folder=None):
                 forward.wait(3)
             except subprocess.TimeoutExpired:
                 forward.kill()
+
+
+# ---------------------------------------------------------------- command line
+
+def main(argv):
+    command = argv[1] if len(argv) > 1 else 'status'
+    if command in ('status', 'find'):
+        found = find()
+        if command == 'find' or found['problem']:
+            print(f'見つけた設定：{found["config"] or "なし"}\nGGUF：{found["folder"] or "なし"}'
+                  + (f'\nこのPCでは動かせません：{found["problem"]}' if found['problem'] else ''))
+        state = status()
+        print(describe(state))
+        if state['loaded'] or command == 'find':
+            print(f'話しかける画面：{URL}\nOpenAI 互換 API：{API}（モデル名 {MODEL_ID}、キーなし）')
+        return 0
+    if command == 'start-local':
+        start_local(print)
+        print(f'動いています：{URL}')
+        return 0
+    if command == 'stop-local':
+        print('止めました。' if stop_local() else 'このPCの Qwen4 は動いていません。')
+        return 0
+    print('使い方：strata_ai.py status | find | start-local | stop-local', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

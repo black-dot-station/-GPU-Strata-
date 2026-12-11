@@ -6,6 +6,7 @@ import threading
 from gi.repository import Gdk, GLib, GObject, Gtk, Pango
 import inventory
 import rental
+import strata_ai
 
 
 def text(value, style="", *, width=None):
@@ -96,11 +97,15 @@ class Market(Gtk.Box):
         self.sort = dropdown(["料金が安い順", "VRAMが多い順", "機種名順", "空き優先"])
         for control in (self.cloud, self.vram, self.sort):
             filters.append(control)
+        self.only_free = Gtk.CheckButton(label="空きだけ")
+        self.only_free.set_tooltip_text("満室の機種を隠します（予約したいときは外します）。")
+        filters.append(self.only_free)
         self.append(filters)
 
         limits = row(7)
-        self.summary = text("", "caption")
+        self.summary = text("", "summaryline")
         self.summary.set_hexpand(True)
+        self.summary.set_wrap(True)
         limits.append(self.summary)
         self.allow_jupyter = Gtk.CheckButton(label="直接SSHが使えない時はJupyterで作業")
         self.allow_jupyter.set_tooltip_text("JupyterでGPU計算が成功したら作業画面を開きます。ローカルのスクリプト転送には直接SSHが必要です。")
@@ -109,6 +114,8 @@ class Market(Gtk.Box):
         self.limits = tuple(map(Decimal, ("0.34", "0.50", "1.00", "2.00", "5.00", "10.00")))
         self.budget = dropdown([f"${limit:.2f}" for limit in self.limits])
         limits.append(self.budget)
+        for control in (self.allow_jupyter, self.budget):
+            control.set_valign(Gtk.Align.CENTER)
         self.append(limits)
         table = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         table.add_css_class("stocktable")
@@ -141,10 +148,11 @@ class Market(Gtk.Box):
         self.account_btn = Gtk.Button(label="接続設定を開く")
         self.tray.append(self.account_btn)
         self.append(self.tray)
-        self.note = text("50 GBディスク込み。起動後は停止まで課金。発注直前に上限を確認し、割当額が上限を超えた場合は自動停止します（停止までの料金がかかります）。", "caption")
+        self.note = text(f"料金はディスク{inventory.disk_gb(0)} GB込み。起動後は停止まで課金。発注直前に上限を確認し、割当額が上限を超えた場合は自動停止します（停止までの料金がかかります）。", "caption")
         self.note.set_wrap(True)
         self.append(self.note)
         self.search.connect("search-changed", lambda _: self.render())
+        self.only_free.connect("toggled", lambda *_: self.render())
         for control in (self.cloud,self.vram,self.sort,self.budget):
             control.connect("notify::selected", lambda *_: self.render())
         self.update_order()
@@ -195,7 +203,7 @@ class Market(Gtk.Box):
         run_async(rental.billing_balance, received)
 
     def cells(self, parent, values):
-        for value,width in zip(values,(76,None,72,96,153)):
+        for value,width in zip(values,(70,None,64,92,128)):
             cell = text(value) if isinstance(value, str) else value
             if width:
                 cell.set_size_request(width,-1)
@@ -373,45 +381,67 @@ class Market(Gtk.Box):
         memory = (0,24,48,80)[self.vram.get_selected()]
         rows = [o for o in self.offers if (not cloud or o.cloud==cloud) and o.memory>=memory
                 and needle in (o.model+" "+o.name).casefold()]
+        hidden = 0
+        if self.only_free.get_active() and self.fresh:
+            hidden = sum(o.available is not True for o in rows)
+            rows = [o for o in rows if o.available is True]
         keys = (lambda o:(o.hourly,o.name), lambda o:(-o.memory,o.hourly,o.name),
                 lambda o:(o.name.casefold(),o.hourly), lambda o:(o.available is not True,o.hourly,o.name))
         rows.sort(key=keys[self.sort.get_selected()])
         count = sum(o.available is True for o in rows)
-        full = sum(o.available is False for o in rows)
+        full = sum(o.available is False for o in rows) + hidden
         budget = self.limits[self.budget.get_selected()]
         affordable = sum(o.available is True and o.hourly <= budget for o in rows)
-        self.summary.set_text(f"○ 空き {count}件（上限内 {affordable}件）　× 満室 {full}件" if self.fresh else
-                              (f"{self.last_error}のため在庫は不明です。自動で再確認します。" if self.last_error else "在庫を確認しています…"))
+        if self.fresh:
+            summary = f"いま借りられる {count}件・そのうち料金上限 ${budget:.2f} 以内 {affordable}件・満室 {full}件"
+            if count and not affordable:
+                summary += "（上限を上げるか「確認して起動」で借りられます）"
+        else:
+            summary = (f"{self.last_error}のため在庫は不明です。自動で再確認します。" if self.last_error else "在庫を確認しています…")
+        self.summary.set_text(summary)
         active = bool(self.order and self.order.get("state") not in rental.TERMINAL)
         for offer in rows:
             line = row()
             line.add_css_class("stockrow")
             available = offer.available if self.fresh else None
-            status = {True:("○  空き","stockyes"),False:("×  満室","stockno"),None:("―  不明","caption")}[available]
-            model = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            line.add_css_class({True: "row-free", False: "row-full", None: "row-unknown"}[available])
+            status = {True:("●  空き","stockyes"),False:("満室","stockno"),None:("―  不明","caption")}[available]
+            model = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             name = text(offer.name,"stockname")
             name.set_ellipsize(Pango.EllipsizeMode.END)
             model.append(name)
-            model.append(text(offer.cloud.title(),"caption"))
-            action = Gtk.Button(label="今すぐ起動" if available else "予約して自動起動")
+            tags = row(6)
+            tags.append(text(offer.cloud.title(), "tag"))
+            if strata_ai.gpu_ok(offer.model, offer.memory):
+                qwen = text("Qwen4 対応", "tag-ai")
+                qwen.set_tooltip_text("このGPUで「AI · Qwen4」を動かせます。")
+                tags.append(qwen)
+            model.append(tags)
             within_budget = offer.hourly <= budget
+            price = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            price.append(text(f"${offer.hourly:.2f}", "price-in" if within_budget else "price-over"))
+            price.append(text("上限内" if within_budget else "上限超え", "caption"))
+            action = Gtk.Button(label="今すぐ起動" if available else "予約")
             if not within_budget:
-                action.set_label("料金を確認して起動" if available else "料金を確認して予約")
+                action.set_label("確認して起動" if available else "確認して予約")
             if available is None:
-                action.set_label("在庫確認待ち")
+                action.set_label("確認待ち")
             if active:
                 same = (offer.model,offer.cloud)==(self.order["model"],self.order["cloud"])
-                action.set_label("受付中" if same else "別の予約が進行中")
+                action.set_label("受付中" if same else "ほかを受付中")
             billing_blocked = self.billing_bar.get_visible() and (self.balance_loading or self.balance_empty)
             action.set_sensitive(available is not None and not active and not self.changing and not billing_blocked)
-            if within_budget and offer.model==rental.PREFERRED and offer.cloud=="COMMUNITY":
+            if available and within_budget:
                 action.add_css_class("action")
+            elif not available:
+                action.add_css_class("quiet")
             if not active and available is not None:
-                tip = (f"空き次第、上限 ${offer.hourly:.2f}/時で1台起動します。" if within_budget else
-                       f"上限 ${budget:.2f}/時を超えています。今回の料金を確認できます。")
+                tip = ((f"空き次第、上限 ${offer.hourly:.2f}/時で1台起動します。" if not available else
+                        f"上限 ${offer.hourly:.2f}/時で1台起動します。") if within_budget else
+                       f"上限 ${budget:.2f}/時を超えています。今回の料金を確認してから借りられます。")
                 action.set_tooltip_text(tip)
             action.connect("clicked",lambda _,o=offer,b=budget: self.choose_offer(o,b))
-            self.cells(line,[text(*status),model,text(f"{offer.memory} GB"),text(f"${offer.hourly:.2f}"),action])
+            self.cells(line,[text(*status),model,text(f"{offer.memory} GB", "vram"),price,action])
             self.listing.append(line)
         if not rows:
             empty = text("該当する機種がありません。" if self.fresh else "在庫の取得を待っています。")

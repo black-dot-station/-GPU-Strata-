@@ -9,16 +9,17 @@ from urllib.error import HTTPError
 import urllib.request
 
 import gpu
-from strata_ai import MIN_VRAM_GB
+import strata_ai
 
 ROOT = gpu.PROFILE
-DISK_GB = 50
+DISK_GB = 50          # what orders before 2.0.0 got (and the default for a Pod that does not say)
+AI_DISK_GB = 100      # Qwen4: GGUF 29.6 GB + Strata's prepared trunk 16 GB + engine, with room to spare
 DISK_RATE = Decimal("0.10") / 730  # RunPod container disk, per GB per hour while running
 
 
 def disk_gb(memory):
-    """Container disk an order gets. The AI model is about 11 GB, so every GPU gets the same disk."""
-    return DISK_GB
+    """Container disk an order gets. Every GPU gets room for the AI model (Qwen4, about 60 GB with Strata's files)."""
+    return AI_DISK_GB
 
 
 def disk_cost(gb):
@@ -33,10 +34,10 @@ QUERY = """query {
   gpuTypes {
     id displayName memoryInGb communityPrice securePrice
     communityCloud secureCloud
-    community: lowestPrice(input:{gpuCount:1, secureCloud:false, supportPublicIp:true, minCudaVersion:"12.8", minDisk:50}) {
+    community: lowestPrice(input:{gpuCount:1, secureCloud:false, supportPublicIp:true, minCudaVersion:"13.0", minDisk:100}) {
       stockStatus uninterruptablePrice availableGpuCounts
     }
-    secure: lowestPrice(input:{gpuCount:1, secureCloud:true, minCudaVersion:"12.8", minDisk:50}) {
+    secure: lowestPrice(input:{gpuCount:1, secureCloud:true, minCudaVersion:"13.0", minDisk:100}) {
       stockStatus uninterruptablePrice availableGpuCounts
     }
   }
@@ -125,10 +126,10 @@ def ai_candidate(target):
         return False
     memory = target.get("vram_gb")
     if isinstance(memory, int) and model.upper().startswith("NVIDIA"):
-        return memory >= MIN_VRAM_GB
+        return strata_ai.gpu_ok(model, memory)
     for offer in read_snapshot().offers:
         if model.casefold() in (offer.model.casefold(), offer.name.casefold()):
-            return offer.memory >= MIN_VRAM_GB
+            return strata_ai.gpu_ok(offer.model, offer.memory)
     return None
 
 

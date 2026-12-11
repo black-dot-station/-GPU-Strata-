@@ -56,6 +56,30 @@ window.gpu { background: #f2f5f2; color: #172f2a; }
 .rental-guide { margin: 6px 18px 8px; padding: 10px 12px; background: #e5f1e8; color: #193b31; border-left: 3px solid #28764f; border-radius: 7px; }
 .output { background: #e7ede8; border-radius: 8px; padding: 8px; }
 .output textview, .output text { background: #e7ede8; color: #233c32; font-family: monospace; font-size: 12px; }
+.tabs button { padding: 4px 14px; }
+.tabs button:checked { background: #1a5a43; color: #ffffff; font-weight: bold; }
+.barpod { padding: 2px 10px; border-radius: 14px; border: none; }
+.barpod-on { background: #dcefe2; color: #0d5b3a; font-weight: bold; }
+.barpod-off { background: #eceeec; color: #4f5f58; }
+.gpu button.action:disabled { background: #c7d5cb; color: #4f665b; opacity: 1; }
+.stockrow { padding: 7px 12px; }
+.stockrow button { padding: 3px 12px; min-height: 30px; }
+.row-free { background: #f3faf5; }
+.row-full .stockname, .row-full .vram, .row-full .price-in, .row-full .price-over { color: #7c8f86; }
+.row-full .stockname { font-weight: 600; }
+.stockno { color: #9a8b86; }
+.stockyes { color: #097244; font-weight: bold; }
+.tag { background: #e8eee9; color: #4c6359; border-radius: 6px; padding: 0 7px; font-size: 11px; }
+.tag-ai { background: #dcefe2; color: #12603f; border-radius: 6px; padding: 0 7px; font-size: 11px; font-weight: bold; }
+.price-in { color: #0b6b40; font-weight: bold; font-size: 15px; }
+.price-over { color: #355247; font-weight: bold; font-size: 15px; }
+.gpu button.quiet { background: transparent; border: 1px solid #d3ddd5; color: #3f584d; }
+.gpu button.quiet:hover { background: #eef3ef; }
+.summaryline { color: #2c4a3d; font-weight: 600; }
+.hero button { background: rgba(255,255,255,0.14); color: #f3faf6; border: none; padding: 6px 16px; }
+.hero button:hover { background: rgba(255,255,255,0.24); }
+.hero button.lead { background: #8fdcae; color: #0f2e25; font-weight: bold; }
+.hero button:disabled { opacity: 0.4; }
 """
 
 
@@ -110,11 +134,7 @@ class Manager(Gtk.ApplicationWindow):
         self.last_pod_check = float("-inf")
         self.follow_pod = self.follow_source = self.stopping_pod = None
         self.start_grace_until = 0
-        self.page_title = label("RunPod GPU マネージャー", "heading")
-        bar.set_title_widget(self.page_title)
-        refresh = Gtk.Button(label="↻  更新", tooltip_text="表示中の画面を更新")
-        refresh.connect("clicked", lambda _: self.refresh_page(manual=True))
-        bar.pack_end(refresh)
+        self.bar = bar
         self.set_titlebar(bar)
         body = box(11, True)
         for side in ("bottom", "start", "end"):
@@ -128,50 +148,62 @@ class Manager(Gtk.ApplicationWindow):
         self.market.require_account = self.require_account
         self.stack.add_titled(self.market, "market", "GPU一覧・予約")
         self.stack.add_titled(body, "pod", "Podを操作")
-        self.console_page = pod_web.PodWeb(True, self.stack.set_visible_child_name)
+        self.console_page = pod_web.PodWeb(True, self.leave_console)
         self.lab_page = pod_web.PodWeb(False, self.stack.set_visible_child_name, self.lab_state_changed)
-        self.stack.add_titled(self.console_page, "console", "RunPod管理")
+        self.console_window = self.build_console_window()
         self.stack.add_titled(self.lab_page, "lab", "JupyterLab")
         self.ai = ai_page.AIPage()
-        self.stack.add_titled(self.ai, "ai", "AI · Inkling")
+        self.stack.add_titled(self.ai, "ai", "AI · Qwen4")
         self.account_page = account.Account(self.account_finished, self.open_credentials, self.request_sign_out,
             signup=lambda: self.open_console_section("https://console.runpod.io/signup", "account"))
         self.market.billing_btn.connect("clicked", lambda _: self.open_console_section("https://console.runpod.io/user/billing", "market"))
         self.market.account_btn.connect("clicked", lambda _: self.select_page(None, GLib.Variant("s", "account")))
         self.stack.add_named(self.account_page, "account")
-        setup_action = Gio.SimpleAction.new("ai-setup", None)
-        setup_action.connect("activate", self.ai_setup)
-        self.add_action(setup_action)
         self.navigation = Gio.Menu()
-        self.navigation.append("AIセットアップ", "win.ai-setup")
-        for page, title in (("market", "GPU一覧・予約"), ("lab", "作業画面"), ("ai", "AI · Inkling"),
-                            ("pod", "Podの電源・状態"), ("console", "RunPod公式管理画面"),
-                            ("account", "RunPodの接続設定")):
-            self.navigation.append(title, "win.page::" + page)
+        self.navigation.append("RunPodの接続設定", "win.page::account")
+        console_action = Gio.SimpleAction.new("console", None)
+        console_action.connect("activate", lambda *_: self.open_console())
+        self.add_action(console_action)
+        self.navigation.append("RunPod公式管理画面（別の窓）", "win.console")
         self.logout_action = Gio.SimpleAction.new("sign-out", None)
         self.logout_action.connect("activate", self.request_sign_out)
         self.logout_action.set_enabled(bool(gpu.connection().get("slot") or gpu.connection().get("pending_clear")))
         self.add_action(self.logout_action)
         self.navigation.append("サインアウト", "win.sign-out")
         self.guide = guide.RentalGuide(self)
-        show_guide = Gio.SimpleAction.new("rental-guide", None)
-        show_guide.connect("activate", self.guide.start)
-        self.add_action(show_guide)
-        self.navigation.append("初めてGPUを借りる", "win.rental-guide")
-        about = Gio.SimpleAction.new("about", None)
-        about.connect("activate", self.about)
-        self.add_action(about)
-        self.navigation.append("このソフトについて", "win.about")
         show_page = Gio.SimpleAction.new("page", GLib.VariantType.new("s"))
         show_page.connect("activate", self.select_page)
         self.add_action(show_page)
-        bar.pack_start(Gtk.MenuButton(label="メニュー", menu_model=self.navigation))
+        # The bar: the Pod at a glance (left), the four screens as tabs (middle), refresh and the menu (right).
+        self.bar_pod = Gtk.Button()
+        self.bar_pod.add_css_class("barpod")
+        self.bar_pod.set_tooltip_text("いま選んでいるPod。押すと「電源・状態」を開きます。")
+        self.bar_pod.connect("clicked", lambda _: self.select_page(None, GLib.Variant("s", "pod")))
+        self.bar_pod_label = label("Pod を確認中…")
+        self.bar_pod.set_child(self.bar_pod_label)
+        bar.pack_start(self.bar_pod)
+        tabs = box(0)
+        tabs.add_css_class("linked")
+        tabs.add_css_class("tabs")
+        self.tabs = {}
+        for page, title, tip in (("market", "GPU一覧", "GPUの空きと料金・予約"), ("pod", "電源・状態", "Podの起動・停止・GPUの様子"),
+                                 ("lab", "作業画面", "Pod の JupyterLab"), ("ai", "AI · Qwen4", "Qwen4 を動かす・点検と更新")):
+            tab = Gtk.ToggleButton(label=title, tooltip_text=tip)
+            if self.tabs:
+                tab.set_group(next(iter(self.tabs.values())))
+            tab.connect("toggled", self.tab_toggled, page)
+            tabs.append(tab)
+            self.tabs[page] = tab
+        bar.set_title_widget(tabs)
+        menu = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=self.navigation)
+        menu.set_tooltip_text(f"{brand.PUBLIC_NAME}　バージョン {brand.VERSION}")
+        bar.pack_end(menu)
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="表示中の画面を更新")
+        refresh.connect("clicked", lambda _: self.refresh_page(manual=True))
+        bar.pack_end(refresh)
         version = label("v" + brand.VERSION, "caption")
         version.set_tooltip_text(f"{brand.PUBLIC_NAME}　バージョン {brand.VERSION}\n{Path(__file__).resolve().parent}")
-        bar.pack_start(version)
-        self.context_btn = button("電源・状態", self.context_action)
-        self.context_btn.set_visible(False)
-        bar.pack_end(self.context_btn)
+        bar.pack_end(version)
         content = box(0, True)
         content.append(self.guide)
         self.stack.set_vexpand(True)
@@ -192,6 +224,15 @@ class Manager(Gtk.ApplicationWindow):
         detail.append(self.rate)
         self.pod_label = label("Pod  " + gpu.POD, "subtitle", True)
         detail.append(self.pod_label)
+        self.repair_btn = button("SSH 再接続", self.repair)
+        self.start_btn = button("起動", lambda: self.confirm_power("start"), "lead")
+        self.stop_btn = button("停止", lambda: self.confirm_power("stop"))
+        power_buttons = box(8)
+        power_buttons.set_halign(Gtk.Align.END)
+        power_buttons.set_margin_top(6)
+        for item in (self.repair_btn, self.start_btn, self.stop_btn):
+            power_buttons.append(item)
+        detail.append(power_buttons)
         hero.append(detail)
         body.append(hero)
 
@@ -224,11 +265,6 @@ class Manager(Gtk.ApplicationWindow):
         self.notice.set_wrap(True)
         self.notice.set_hexpand(True)
         power.append(self.notice)
-        self.repair_btn = button("SSH 再接続", self.repair)
-        self.start_btn = button("起動", lambda: self.confirm_power("start"))
-        self.stop_btn = button("停止", lambda: self.confirm_power("stop"))
-        for item in (self.repair_btn, self.start_btn, self.stop_btn):
-            power.append(item)
         body.append(power)
         idle_row = box(8)
         enabled, minutes = idle.settings()
@@ -298,6 +334,7 @@ class Manager(Gtk.ApplicationWindow):
         self.connect("close-request", self.on_close)
         self.sync_buttons()
         self.stack.connect("notify::visible-child-name", self.page_changed)
+        self.sync_tabs()
         self.market.connect("order-changed", lambda *_: self.follow_order())
         self.stack.connect("notify::visible-child-name", self.guide.refresh)
         self.market.connect("order-changed", self.guide.refresh)
@@ -308,11 +345,6 @@ class Manager(Gtk.ApplicationWindow):
         if not gpu.connection().get("configured"):
             self.stack.set_visible_child_name("account")
         GLib.idle_add(self.check_connection)
-
-    def about(self, *_):
-        dialog = Gtk.AboutDialog(transient_for=self, modal=True, program_name=brand.PUBLIC_NAME,
-                                 version=brand.VERSION, authors=[brand.AUTHOR], logo_icon_name="jp.local.RunpodDesktop")
-        dialog.present()
 
     def request_sign_out(self, *_):
         if self.signing_out:
@@ -339,6 +371,7 @@ class Manager(Gtk.ApplicationWindow):
         self.signing_out = True
         self.set_sensitive(False)
         self.ai.pod_gone()
+        self.console_window.set_visible(False)
         self.console_page.discard()
         self.lab_page.discard()
         self.follow_pod = self.follow_source = None
@@ -415,10 +448,69 @@ class Manager(Gtk.ApplicationWindow):
     def open_credentials(self):
         self.open_console_section("https://console.runpod.io/user/settings", "account")
 
-    def open_console_section(self, url, return_page):
+    def build_console_window(self):
+        """RunPod's own console in a window of its own, beside this one (hidden, not destroyed, when closed)."""
+        window = Gtk.Window(title="RunPod公式管理画面", default_width=1150, default_height=820)
+        window.add_css_class("gpu")
+        head = Gtk.HeaderBar()
+        reload = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="読み込み直す")
+        reload.connect("clicked", lambda _: self.console_page.activate(True))
+        head.pack_start(reload)
+        self.console_done = Gtk.Button(label="閉じる")
+        self.console_done.add_css_class("action")
+        self.console_done.connect("clicked", lambda _: self.close_console())
+        head.pack_end(self.console_done)
+        window.set_titlebar(head)
+        window.set_child(self.console_page)
+        window.connect("close-request", lambda *_: self.close_console() or True)
+        return window
+
+    def open_console(self, url=None, return_page=None):
         self.console_return = return_page
-        self.stack.set_visible_child_name("console")
+        self.console_done.set_label({"market": "残高を再確認して閉じる", "account": "接続設定に戻る"}.get(return_page, "閉じる"))
+        self.console_window.present()
         self.console_page.activate(url=url)
+        self.guide.refresh()
+
+    def open_console_section(self, url, return_page):
+        self.open_console(url, return_page)
+
+    def console_open(self):
+        return self.console_window.get_visible()
+
+    def close_console(self):
+        page, self.console_return = self.console_return, None
+        self.console_page.section_url = None
+        self.console_window.set_visible(False)
+        if page:
+            self.stack.set_visible_child_name(page)
+            if page == "market":
+                self.market.check_balance()
+        self.present()
+        self.guide.refresh()
+
+    def leave_console(self, page):
+        """The console's own buttons ("Podを操作", "GPU一覧・予約") bring this window forward on that screen."""
+        self.console_return = None
+        self.close_console()
+        self.stack.set_visible_child_name(page)
+
+    def tab_toggled(self, tab, page):
+        if tab.get_active() and self.stack.get_visible_child_name() != page:
+            self.select_page(None, GLib.Variant("s", page))
+            if self.stack.get_visible_child_name() != page:
+                self.page_changed()
+
+    def show_bar_pod(self, key, status):
+        name = (self.model.get_text() or "Pod").removeprefix("NVIDIA ")
+        rate = self.state.get("cost")
+        text = f"{'●' if key == 'RUNNING' else '○'}  {name}　{status}"
+        if key == "RUNNING" and isinstance(rate, (int, float)):
+            text += f"　${rate:.2f}/時"
+        self.bar_pod_label.set_text(text)
+        for style in ("barpod-on", "barpod-off"):
+            self.bar_pod.remove_css_class(style)
+        self.bar_pod.add_css_class("barpod-on" if key == "RUNNING" else "barpod-off")
 
     def initial_page(self):
         if self.market.closed:
@@ -487,22 +579,6 @@ class Manager(Gtk.ApplicationWindow):
         else:
             self.market.message.set_text(self.lab_page.message.get_text())
 
-    def context_action(self):
-        if self.stack.get_visible_child_name() == "console" and self.console_return:
-            page = self.console_return
-            self.stack.set_visible_child_name(page)
-            if page == "market":
-                self.market.check_balance()
-            return
-        if self.stack.get_visible_child_name() in ("lab", "ai"):
-            self.stack.set_visible_child_name("pod")
-        else:
-            self.stack.set_visible_child_name("lab" if self.lab_page.loaded else "market")
-
-    def ai_setup(self, *_):
-        self.ai.setup()
-        self.stack.set_visible_child_name("ai")
-
     def select_page(self, _, value):
         if self.follow_source == "startup":
             self.follow_pod = self.follow_source = None
@@ -519,24 +595,20 @@ class Manager(Gtk.ApplicationWindow):
 
     def page_changed(self, *_):
         page = self.stack.get_visible_child_name()
-        if page != "console":
-            self.console_return = None
-            self.console_page.section_url = None
-        titles = {"market": "RunPod GPU マネージャー", "lab": "作業画面 · JupyterLab",
-                  "pod": "Podの電源・状態", "console": "RunPod公式管理画面", "account": "RunPodの接続設定", "ai": "AI · Inkling"}
-        self.page_title.set_text(titles[page])
-        self.context_btn.set_visible(page != "market" or self.lab_page.loaded)
-        self.context_btn.set_label("電源・状態" if page in ("lab", "ai") else
-                                   ("作業に戻る" if self.lab_page.loaded else "GPU一覧に戻る"))
-        if page == "console" and self.console_return:
-            self.context_btn.set_label("残高を再確認して戻る" if self.console_return == "market" else "接続設定に戻る")
+        titles = {"market": "GPU一覧", "lab": "作業画面", "pod": "電源・状態", "account": "接続設定", "ai": "AI · Qwen4"}
+        self.set_title(f"RunPod GPU マネージャー · {titles.get(page, '')}")
+        self.sync_tabs()
         self.refresh_page()
+
+    def sync_tabs(self):
+        page = self.stack.get_visible_child_name()
+        for name, tab in self.tabs.items():
+            if (name == page) != tab.get_active():
+                tab.set_active(name == page)
 
     def refresh_page(self, manual=False):
         page = self.stack.get_visible_child()
-        if page in (self.console_page, self.lab_page):
-            if page is self.console_page and self.console_return and not manual:
-                return
+        if page is self.lab_page:
             page.activate(manual)
         elif page == self.ai:
             self.ai.activate()
@@ -567,6 +639,7 @@ class Manager(Gtk.ApplicationWindow):
         self.ai.shutdown()
         self.market.shutdown()
         self.console_page.shutdown()
+        self.console_window.destroy()
         self.lab_page.shutdown()
         GLib.source_remove(self.poll_timer)
         GLib.source_remove(self.hold_timer)
@@ -691,13 +764,15 @@ class Manager(Gtk.ApplicationWindow):
             metric.set_text(value)
         status = STATE.get(key, "電源状態不明")
         self.status.set_text(f"●  {status}　·　SSH 接続済み" if data else f"○  {status}")
+        self.show_bar_pod(key, status)
         order = rental.read_order()
         if (not data and key == "RUNNING" and order.get("pod") == gpu.POD and
                 order.get("state") == "ready" and order.get("connection_mode") == "jupyter"):
             self.status.set_text(f"●  {status}　·　JupyterでGPU計算確認済み")
         rate = self.state.get("cost")
         self.rate.set_text(f"GPUの時間単価　＄{rate:.2f} / 時間" if isinstance(rate, (int,float)) else "GPU単価　—")
-        note = "ウィンドウを閉じてもPodは稼働を続けます。" if key == "RUNNING" else status
+        note = {"RUNNING": "ウィンドウを閉じてもPodは稼働を続けます（停止するまで課金されます）。",
+                "EXITED": "止まっています。上の「起動」で同じPodを動かせます（動かすと課金が始まります）。"}.get(key, f"Podの状態：{status}")
         self.notice.set_text("  ".join(issues) or note)
         self.stamp.set_text(datetime.datetime.now().strftime("%H:%M:%S 更新"))
         self.sync_buttons()
