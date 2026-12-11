@@ -71,10 +71,20 @@ def lab_state(pod, connected):
     if connected:
         return status, []
     env = state.get("env") or {}
-    password = env.get("JUPYTER_PASSWORD") or env.get("JUPYTER_TOKEN") or jupyter_token(pod)
+    password = env.get("JUPYTER_PASSWORD") or env.get("JUPYTER_TOKEN") or saved_password(pod) or jupyter_token(pod)
     if not password:
         return "NO_TOKEN", []
     return status, login_cookies(lab_origin(pod), password)
+
+
+def saved_password(pod):
+    """The password the app gave this Pod when it rented it (RunPod does not show it back)."""
+    import rental
+    try:
+        order = rental.read_order() or {}
+    except (OSError, ValueError):
+        return ""
+    return order.get("jupyter_password", "") if order.get("pod") == pod else ""
 
 
 def jupyter_token(pod):

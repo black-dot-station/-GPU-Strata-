@@ -92,6 +92,8 @@ def restart(key, pod, previous):
             order["vram_gb"] = previous["vram_gb"]
         if previous.get("allow_jupyter"):
             order["allow_jupyter"] = True
+        if previous.get("jupyter_password"):
+            order["jupyter_password"] = previous["jupyter_password"]
     else:
         disk = pod.get("disk", DISK_GB)
         price = (Decimal(str(pod["cost"])) + disk_cost(disk)).quantize(Decimal(".01"), rounding=ROUND_CEILING)
@@ -221,7 +223,8 @@ def create(key, order):
                "ports":["22/tcp","8888/http"], "mounts":{}, "startJupyter":True, "startSsh":True,
                "env":{"PUBLIC_KEY":public,"RUNPOD_DESKTOP_PAIRING":proof,
                       # Without it RunPod no longer starts JupyterLab with a known token; the work page signs in with it.
-                      "JUPYTER_PASSWORD":secrets.token_urlsafe(24)}}
+                      # RunPod hides it when the Pod is read back, so the order keeps it too (a 0600 file).
+                      "JUPYTER_PASSWORD":order.setdefault("jupyter_password", secrets.token_urlsafe(24))}}
     order["vram_gb"] = selected.memory
     save(order, "submitted", "RunPodに発注しています。")
     try:

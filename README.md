@@ -4,11 +4,11 @@
 
 ## インストール
 
-1. このリポジトリの **Releases** を開き、v2.4.2の **Assets** から `runpod-gpu-desktop_2.4.2_all.deb` をダウンロードします。
+1. このリポジトリの **Releases** を開き、v2.4.3の **Assets** から `runpod-gpu-desktop_2.4.3_all.deb` をダウンロードします。
 2. ダウンロードしたフォルダーで、次のコマンドを実行します。
 
    ```sh
-   sudo apt install ./runpod-gpu-desktop_2.4.2_all.deb
+   sudo apt install ./runpod-gpu-desktop_2.4.3_all.deb
    ```
 
 3. アプリ一覧から **RunPod GPU マネージャー** を開きます。デスクトップ環境にはGTK 4.12以降、WebKitGTK 6.0、GNOMEキーリングとsystemdのユーザーセッションが必要です。
@@ -114,6 +114,7 @@ python3 /usr/share/runpod-desktop/checks.py log              # これまでの�
 - Strata デスクトップアプリ（AppImage の取得・署名確認・接続の登録）を使うのをやめ、話しかける画面は Strata のサーバー自身の画面にしました。起動・停止は Strata 公式の `strata runtime` で行います。
 - 借りたGPUのサーバーは APIキーなしで Pod の 127.0.0.1 だけに立て、このPCからは SSH のトンネルでだけ届きます。
 - 1.9.x が Pod に残した Inkling のサーバーは、準備のときに止めて消します。
+- 借りたときに決めた Jupyter の合言葉をアプリ側にも残すようにしました（RunPod は読み返しのときに隠すため）。SSH が使えない Pod でも作業画面に自動で入れます。
 - 作業画面が、Pod は稼働中なのに「再接続」の画面のまま1分ずつ待っていたのを直しました。JupyterLab が立ち上がるまで5秒ごとに確かめ、開けしだい表示します（待っている間はくるくると経過秒数を出します）。
 - 作業画面が Jupyter の「Password or token」で止まっていたのを直しました。RunPod が合言葉を知らせなくなったので、借りるときにアプリが合言葉を決めて渡し、前に借りた Pod は SSH で Jupyter に聞いて自動で入ります。
 - 接続設定の「Podを選ぶ」一覧を、使用中・稼働中のPodと、アプリが作っていないPodだけにしました（GPU名・状態・作成日で表示）。借りるたびに増えていた、止まったままの古いPodは、新しく借りたPodが使えるようになった時点で自動で削除します（中のファイルも消えます。使用中のPodと、このアプリが作っていないPodは消しません）。いま残っている分は「前に借りて止めたままのPodを削除（N台）」でまとめて消せます。
