@@ -414,7 +414,7 @@ class Market(Gtk.Box):
             tags.append(text(offer.cloud.title(), "tag"))
             if strata_ai.gpu_ok(offer.model, offer.memory):
                 qwen = text("Qwen4 対応", "tag-ai")
-                qwen.set_tooltip_text("このGPUで「AI · Qwen4」を動かせます。")
+                qwen.set_tooltip_text("このGPUで「AI · Qwen4」を動かせます。借りてから使えるまで約10分（毎回 Strata とモデルを用意します）。")
                 tags.append(qwen)
             model.append(tags)
             within_budget = offer.hourly <= budget

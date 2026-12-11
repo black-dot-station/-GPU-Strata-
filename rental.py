@@ -375,10 +375,16 @@ def boot(key, order):
                 except Exception as exc:
                     raise PairingError("直接SSHが使えないため、Jupyterの起動・GPU計算を確認しています。") from exc
             else:
+                if not order.get("ai_started"):
+                    order["ai_started"] = start_ai(order)
                 stage = "PyTorchのGPU計算"
                 gpu.gpu_test()
         except (RuntimeError, ValueError, OSError, ImportError, subprocess.SubprocessError) as exc:
             detail = str(exc) if isinstance(exc, PairingError) else f"{stage}を確認できていません。"
+            if stage == "PyTorchのGPU計算" and str(exc).strip():
+                # Keep the Pod's own last error line (CUDA, driver, missing torch): it says why, the summary does not.
+                order["last_error"] = str(exc).strip().splitlines()[-1][:240]
+                detail += f"（{order['last_error']}）"
             if time.time() - order["running_since"] >= 240:
                 order["reason"] = f"{detail} 4分以内に{stage}を確認できず、自動停止します。"
                 save(order, "stopping", order["reason"])
@@ -400,6 +406,26 @@ def boot(key, order):
             return
         order["reason"] = "RunPodの起動エラーです。"
         save(order, "stopping", order["reason"])
+
+
+def start_ai(order):
+    """As soon as SSH answers, start getting Qwen4 ready on the new Pod (Strata and the 29.6 GB GGUF side by
+    side), when the AI page is set to the rented GPU and to prepare it on its own. The AI page later joins the
+    same worker (it holds a lock) and only opens the tunnel. Anything wrong here is left to the AI page."""
+    try:
+        import strata_ai as ai
+        if not ai.OPTION.exists() or ai.where() != ai.POD:
+            return True
+        if inventory.ai_candidate(gpu.target_settings()) is False:
+            return True
+        ai.find()
+        shell = gpu.ssh()
+        ai.preflight(shell)
+        ai.start(shell, ai.POD_WORK)
+        print("Qwen4 の準備を Pod で始めました。", file=sys.stderr)
+    except Exception as exc:
+        print(f"Qwen4 の準備を先に始められませんでした（AIの画面で続けます）: {exc}", file=sys.stderr)
+    return True
 
 
 def tick():

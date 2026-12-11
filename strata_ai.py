@@ -448,23 +448,27 @@ def open_chat():
 # ---------------------------------------------------------------- a Pod over SSH
 
 def worker(work):
-    """The script that runs on the Pod: Strata, the GGUF (sha256 checked), then `strata launch`."""
+    """The script that runs on the Pod: Strata and the GGUF (sha256 checked) side by side, then `strata launch`.
+
+    Installing Strata and fetching each of the three files run at the same time; the launch waits for all.
+    While they run, the log gets one line a few seconds with the bytes fetched so far."""
     folder = f'{work}/{MODEL_FOLDER}'
-    fetch = []
+    total = sum(size for _, size, _ in FILES)
+    jobs = []
     for path, size, sha in FILES:
         name = path.rsplit('/', 1)[1]
         url = f'https://huggingface.co/{REPO}/resolve/main/{path}'
-        fetch.append(f"""if [ ! -e "{folder}/{name}.ok" ]; then
-  stage download
-  if [ "$(stat -c %s "{folder}/{name}" 2>/dev/null || echo 0)" != {size} ]; then
-    curl -fL --retry 5 --retry-delay 5 --connect-timeout 20 -C - -o "{folder}/{name}" {shlex.quote(url)} \\
-      || fail "{name} を Hugging Face から取れませんでした。"
-  fi
-  stage verify
-  echo "{sha}  {folder}/{name}" | sha256sum -c --status || {{ rm -f "{folder}/{name}"; fail "{name} の sha256 が合いません。"; }}
-  : > "{folder}/{name}.ok"
-fi""")
-    downloads = '\n'.join(fetch)
+        jobs.append(f"""( if [ ! -e "{folder}/{name}.ok" ]; then
+    if [ "$(stat -c %s "{folder}/{name}" 2>/dev/null || echo 0)" != {size} ]; then
+      curl -sSfL --retry 5 --retry-delay 5 --connect-timeout 20 -C - -o "{folder}/{name}" {shlex.quote(url)} \\
+        || {{ echo "{name} を Hugging Face から取れませんでした。" > part.failed.{name}; exit 1; }}
+    fi
+    echo "{sha}  {folder}/{name}" | sha256sum -c --status \\
+      || {{ rm -f "{folder}/{name}"; echo "{name} の sha256 が合いません。" > part.failed.{name}; exit 1; }}
+    : > "{folder}/{name}.ok"
+  fi ) 9>&- &
+jobs="$jobs $!\"""")
+    fetch = '\n'.join(jobs)
     return f"""set -u
 umask 077
 cd "{work}"
@@ -472,21 +476,35 @@ exec 9>worker.lock
 flock -n 9 || exit 0
 stage() {{ printf '%s\\n' "$1" > stage.tmp && mv stage.tmp stage; }}
 fail() {{ stage failed; printf '%s\\n' "$1" > error; exit 1; }}
-rm -f error
-if [ ! -x {STRATA} ]; then
-  stage install
-  curl -fsSL --connect-timeout 15 --max-time 120 {RELEASES}install.sh -o install.sh || fail "Strata の公式インストーラーを取得できませんでした。"
-  sh install.sh || fail "Strata の公式インストーラーが失敗しました。"
-else
-  stage update
-  {STRATA} update --yes --stop-model --quiet 9>&- || true
-fi
-if [ -d "{OLD_POD_WORK}" ]; then
-  {STRATA} launch --stop --yes >/dev/null 2>&1
-  rm -rf "{OLD_POD_WORK}"
-fi
+rm -f error part.failed.*
 mkdir -p "{folder}"
-{downloads}
+stage prepare
+jobs=""
+( if [ ! -x {STRATA} ]; then
+    curl -fsSL --connect-timeout 15 --max-time 120 {RELEASES}install.sh -o install.sh \\
+      || {{ echo "Strata の公式インストーラーを取得できませんでした。" > part.failed.install; exit 1; }}
+    sh install.sh > install.log 2>&1 || {{ echo "Strata の公式インストーラーが失敗しました。" > part.failed.install; exit 1; }}
+  else
+    {STRATA} update --yes --stop-model --quiet > install.log 2>&1 || true
+  fi
+  if [ -d "{OLD_POD_WORK}" ]; then
+    {STRATA} launch --stop --yes >/dev/null 2>&1
+    rm -rf "{OLD_POD_WORK}"
+  fi ) 9>&- &
+jobs="$jobs $!"
+{fetch}
+( while :; do
+    got=$(stat -c %s "{folder}"/*.gguf 2>/dev/null | awk '{{s += $1}} END {{print s + 0}}')
+    awk -v g="$got" -v t={total} 'BEGIN {{printf "ダウンロード %.1f / %.1f GB（%d%%）\\n", g / 1e9, t / 1e9, g * 100 / t}}'
+    sleep 3
+  done ) 9>&- &
+reporter=$!
+for job in $jobs; do wait "$job"; done
+kill "$reporter" 2>/dev/null
+if ls part.failed.* >/dev/null 2>&1; then
+  fail "$(cat part.failed.* | head -1)"
+fi
+echo "Strata の用意と、ダウンロード・sha256 の照合が終わりました。"
 stage launch
 {STRATA} launch {LAUNCH} --model-path "{folder}" --yes --no-tui --restart \\
   --access local --port {POD_PORT} 9>&- || fail "strata launch が失敗しました。"
@@ -494,7 +512,8 @@ stage done
 """
 
 
-STAGES = {'install': '公式インストーラーで Strata を入れています。',
+STAGES = {'prepare': f'Strata の導入と、Hugging Face からの{TITLE}（{SIZE}）のダウンロードと sha256 の照合を同時に進めています。',
+          'install': '公式インストーラーで Strata を入れています。',
           'update': 'Pod に前から入っている Strata を最新にしています。',
           'download': f'Hugging Face から {TITLE}（{SIZE}）を取っています。',
           'verify': 'ダウンロードしたファイルの sha256 を確かめています。',

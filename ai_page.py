@@ -155,7 +155,7 @@ class AIPage(Gtk.Box):
         place.append(cards)
         self.place_hint = text('', 'caption', selectable=True)
         place.append(self.place_hint)
-        self.auto = Gtk.CheckButton(label='借りたGPUを起動したら自動で準備する')
+        self.auto = Gtk.CheckButton(label='借りたGPUを起動したら自動で準備する（借りた直後から用意を始めます）')
         self.auto.set_active(ai.OPTION.exists())
         self.auto.connect('toggled', self.preference)
         place.append(self.auto)
@@ -300,6 +300,8 @@ class AIPage(Gtk.Box):
         else:
             hint = (f'VRAM {ai.MIN_VRAM_GB} GB以上の GPU（RTX 4090・5090、L4・L40S、RTX A6000・PRO 6000 など。'
                     'A100・H100・B200 は Qwen4 用エンジンが対応していません）を「GPU一覧・予約」で借りてから押します。'
+                    f'借りてから使えるまで約10分かかります（Pod には毎回なにも無いので、Strata と GGUF（{ai.SIZE}）を同時に用意し、'
+                    '下ごしらえしてから読み込みます。その間も課金されます）。下の「自動で準備する」をオンにしておくと、SSH がつながった直後から用意を始めます。'
                     f'Pod に Strata を入れ、同じ GGUF（{ai.SIZE}）を Hugging Face から取って sha256 を照合し、このPCの設定と'
                     f'同じ選び方で起動します。このPCの{ai.PORT}番は SSH のトンネルで Pod につながり、このアプリを開いている間つながります。'
                     'Pod を止めるとディスクが消えるので、次はダウンロードからやり直します。「使っていないGPUを自動停止」は'
